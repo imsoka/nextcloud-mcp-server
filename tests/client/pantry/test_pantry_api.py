@@ -29,10 +29,12 @@ ITEM = {"id": 42, "listId": 3, "name": "milk", "quantity": "2 l", "done": False}
 
 
 async def test_get_houses_unwraps_ocs_envelope(mocker):
+    """Houses, lists and categories cap the page at 500; 1000 is a 500 error."""
     client, make_request = _client(mocker, [{"id": 1, "name": "Home"}])
 
     assert await client.get_houses() == [{"id": 1, "name": "Home"}]
     assert make_request.call_args.args == ("GET", f"{API}/houses")
+    assert make_request.call_args.kwargs["params"] == {"limit": 500}
 
 
 async def test_get_items_asks_for_the_largest_page(mocker):
