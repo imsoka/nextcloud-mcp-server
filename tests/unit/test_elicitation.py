@@ -283,3 +283,37 @@ def test_astrolabe_settings_path_is_the_personal_settings_section():
     route opens whether pretty URLs are on or off.
     """
     assert ASTROLABE_SETTINGS_PATH == "/index.php/settings/user/astrolabe"
+
+
+def _ctx_with_capabilities(caps):
+    return SimpleNamespace(
+        elicit=AsyncMock(), session=SimpleNamespace(client_capabilities=caps)
+    )
+
+
+async def test_login_url_skips_elicit_when_client_did_not_declare_it():
+    """Gemini declares only roots and sampling and never answers an elicit."""
+    from mcp.types import ClientCapabilities, RootsCapability
+
+    from nextcloud_mcp_server.auth.elicitation import present_login_url
+
+    ctx = _ctx_with_capabilities(
+        ClientCapabilities(roots=RootsCapability(list_changed=True))
+    )
+    assert await present_login_url(ctx, "https://nc/login") == "message_only"
+    ctx.elicit.assert_not_awaited()
+
+
+async def test_login_url_elicits_when_client_declared_it():
+    from mcp.types import ClientCapabilities, ElicitationCapability
+
+    from nextcloud_mcp_server.auth.elicitation import present_login_url
+
+    ctx = _ctx_with_capabilities(
+        ClientCapabilities(elicitation=ElicitationCapability())
+    )
+    ctx.elicit.return_value = SimpleNamespace(
+        action="accept", data=SimpleNamespace(acknowledged=True)
+    )
+    assert await present_login_url(ctx, "https://nc/login") == "accepted"
+    ctx.elicit.assert_awaited_once()
