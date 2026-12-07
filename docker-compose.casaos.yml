@@ -4,7 +4,8 @@
 #
 # Single-user mode: every MCP request acts as NEXTCLOUD_USERNAME. The endpoint has
 # no authentication of its own, so expose it only inside the tailnet
-# (`tailscale serve`), never through a public proxy or Funnel.
+# (`tailscale serve`), never through a public proxy or Funnel. For a public
+# claude.ai connector, switch to login_flow first: see docs/casaos.md.
 name: nextcloud-mcp
 
 services:
