@@ -25,9 +25,12 @@ services:
       NEXTCLOUD_VERIFY_SSL: "true"
       TOKEN_STORAGE_DB: /app/data/tokens.db
     volumes:
-      # A named volume, not a bind mount: it inherits the image's ownership of
-      # /app/data (uid 1000), which a root-created CasaOS AppData dir would not.
-      - nextcloud-mcp-data:/app/data
+      # CasaOS turns a named volume into a bind of "/" (seen on CasaOS 0.4), so
+      # bind an explicit dir. Create it as uid 1000 (the image's appuser) first:
+      #   mkdir /DATA/AppData/nextcloud-mcp   (as a uid-1000 user, or chown 1000)
+      - type: bind
+        source: /DATA/AppData/nextcloud-mcp
+        target: /app/data
     x-casaos:
       envs:
         - container: NEXTCLOUD_HOST
@@ -46,9 +49,6 @@ services:
         - container: "8000"
           description:
             en_us: MCP endpoint, served at /mcp
-
-volumes:
-  nextcloud-mcp-data:
 
 x-casaos:
   architectures:
