@@ -15,8 +15,9 @@ from .ocs import OCS_REQUEST_HEADERS
 
 logger = logging.getLogger(__name__)
 
-#: The largest page the item and list routes accept (``int<1, 1000>``).
-MAX_PAGE = 1000
+#: The largest page each route accepts. Pantry answers 500 above it.
+MAX_PAGE = 500  # houses, lists, categories: int<1, 500>
+MAX_ITEMS = 1000  # checklist items: int<1, 1000>
 
 
 class PantryClient(BaseNextcloudClient):
@@ -69,13 +70,13 @@ class PantryClient(BaseNextcloudClient):
     async def get_items(self, house_id: int, list_id: int) -> list[dict[str, Any]]:
         """Get the items of a checklist, done ones included.
 
-        shortcut: one page of ``MAX_PAGE`` items; page with ``offset`` if a real
+        shortcut: one page of ``MAX_ITEMS`` items; page with ``offset`` if a real
         list ever grows past it.
         """
         return await self._ocs(
             "GET",
             f"/houses/{house_id}/lists/{list_id}/items",
-            params={"limit": MAX_PAGE},
+            params={"limit": MAX_ITEMS},
         )
 
     async def add_item(
