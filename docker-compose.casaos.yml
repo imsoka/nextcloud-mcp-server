@@ -18,7 +18,7 @@ services:
         published: "8765"
         protocol: tcp
     environment:
-      NEXTCLOUD_HOST: http://nextcloud.local
+      NEXTCLOUD_HOST: http://192.168.1.2:10081
       NEXTCLOUD_USERNAME: ""
       NEXTCLOUD_PASSWORD: ""
       NEXTCLOUD_VERIFY_SSL: "true"
