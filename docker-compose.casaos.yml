@@ -15,7 +15,7 @@ services:
     # and Nextcloud's oidc app rejects a scope string over 512 characters.
     command: >-
       --enable-app pantry --enable-app cookbook --enable-app notes
-      --enable-app calendar --enable-app contacts --enable-app deck
+      --enable-app calendar --enable-app contacts
       --enable-app webdav
     container_name: nextcloud-mcp
     restart: unless-stopped
@@ -34,7 +34,7 @@ services:
         openid profile email offline_access pantry.read pantry.write
         cookbook.read cookbook.write notes.read notes.write calendar.read
         calendar.write todo.read todo.write contacts.read contacts.write
-        deck.read deck.write files.read files.write
+        files.read files.write
     volumes:
       # CasaOS turns a named volume into a bind of "/", so
       # bind an explicit dir. Create it as uid 1000 (the image's appuser) first:
