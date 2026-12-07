@@ -1,0 +1,67 @@
+# Personal CasaOS deployment of the fork (branch deploy/casaos, never sent upstream).
+# Install: CasaOS -> App Store -> Custom Install -> Import, paste this file, then
+# fill in the environment variables from the CasaOS UI.
+#
+# Single-user mode: every MCP request acts as NEXTCLOUD_USERNAME. The endpoint has
+# no authentication of its own, so expose it only inside the tailnet
+# (`tailscale serve`), never through a public proxy or Funnel.
+name: nextcloud-mcp
+
+services:
+  nextcloud-mcp:
+    image: ghcr.io/imsoka/nextcloud-mcp-server:casaos
+    container_name: nextcloud-mcp
+    restart: unless-stopped
+    command: ["--transport", "streamable-http"]
+    ports:
+      - target: 8000
+        published: "8765"
+        protocol: tcp
+    environment:
+      NEXTCLOUD_HOST: http://nextcloud.local
+      NEXTCLOUD_USERNAME: ""
+      NEXTCLOUD_PASSWORD: ""
+      NEXTCLOUD_VERIFY_SSL: "true"
+      TOKEN_STORAGE_DB: /app/data/tokens.db
+    volumes:
+      # A named volume, not a bind mount: it inherits the image's ownership of
+      # /app/data (uid 1000), which a root-created CasaOS AppData dir would not.
+      - nextcloud-mcp-data:/app/data
+    x-casaos:
+      envs:
+        - container: NEXTCLOUD_HOST
+          description:
+            en_us: Nextcloud URL as seen from this container (e.g. http://192.168.1.10:10081)
+        - container: NEXTCLOUD_USERNAME
+          description:
+            en_us: Nextcloud user the MCP acts as
+        - container: NEXTCLOUD_PASSWORD
+          description:
+            en_us: App password (Nextcloud -> Personal settings -> Security)
+        - container: NEXTCLOUD_VERIFY_SSL
+          description:
+            en_us: Set to false only for a self-signed Nextcloud certificate
+      ports:
+        - container: "8000"
+          description:
+            en_us: MCP endpoint, served at /mcp
+
+volumes:
+  nextcloud-mcp-data:
+
+x-casaos:
+  architectures:
+    - amd64
+  main: nextcloud-mcp
+  author: imsoka
+  developer: cbcoutinho
+  category: Utilities
+  title:
+    en_us: Nextcloud MCP
+  tagline:
+    en_us: Nextcloud (Calendar, Tasks, Notes, Cookbook, Pantry) for Claude and other MCP clients
+  description:
+    en_us: Fork of cbcoutinho/nextcloud-mcp-server with Pantry support. Endpoint at http://<host>:8765/mcp.
+  icon: https://raw.githubusercontent.com/nextcloud/server/master/core/img/logo/logo.png
+  port_map: "8765"
+  index: /mcp
