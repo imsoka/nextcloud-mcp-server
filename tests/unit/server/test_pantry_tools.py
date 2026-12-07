@@ -209,7 +209,8 @@ async def test_check_items_toggles_only_items_in_the_other_state(pantry, tools):
 async def test_remove_items_reports_what_pantry_skipped(pantry, tools):
     pantry.delete_items.return_value = {
         "success": True,
-        "items": [_item(1, "milk")],
+        # What Pantry really sends: batch delete never fills `items`.
+        "items": [],
         "skipped": [99],
     }
 

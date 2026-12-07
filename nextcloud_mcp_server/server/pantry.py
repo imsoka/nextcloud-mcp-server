@@ -504,10 +504,13 @@ def configure_pantry_tools(mcp: MCPServer):
         house_id = await _house_id(client, house)
         with _pantry_errors(f"removing items from house {house_id}"):
             data = await client.pantry.delete_items(house_id, item_ids)
+        # Batch delete answers `items: []` (it only fills it for move/copy), so
+        # what was removed is what was asked for minus what Pantry skipped.
+        skipped = data["skipped"]
         return RemovePantryItemsResponse(
             house_id=house_id,
-            removed_ids=[i["id"] for i in data["items"]],
-            skipped_ids=data["skipped"],
+            removed_ids=[i for i in item_ids if i not in skipped],
+            skipped_ids=skipped,
         )
 
     @mcp.tool(
