@@ -75,10 +75,15 @@ NEXTCLOUD_OIDC_CLIENT_ID: <client id from step 1>
 NEXTCLOUD_OIDC_CLIENT_SECRET: <client secret from step 1>
 TOKEN_STORAGE_DB: /app/data/tokens.db
 TOKEN_ENCRYPTION_KEY: <generated, see below>
+CIMD_ALLOWED_HOSTS: claude.ai                     # lets claude.ai register itself
 ```
 
 Remove `NEXTCLOUD_USERNAME` and `NEXTCLOUD_PASSWORD`: each user gets their own
 app password through Login Flow v2 the first time they connect.
+
+`CIMD_ALLOWED_HOSTS` matters: the server advertises no registration endpoint,
+so claude.ai identifies itself with a Client ID Metadata Document hosted on
+`claude.ai`. Without the variable, adding the connector fails.
 
 Generate the encryption key (a Fernet key: 32 random bytes, URL-safe base64)
 once and keep it. Changing it loses the stored app passwords:
