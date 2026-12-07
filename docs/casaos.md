@@ -48,12 +48,13 @@ answers 404).
 - Websockets Support: on. Block Common Exploits: on.
 - SSL: Let's Encrypt certificate, Force SSL, HTTP/2.
 - **No Access List.**
-- Advanced, so long streamed responses are not buffered or cut:
+- Advanced, so long streamed responses are not buffered or cut. Leave out
+  `proxy_http_version`: Websockets Support already sets it, and nginx rejects
+  the duplicate (the host shows Offline):
 
   ```nginx
   proxy_buffering off;
   proxy_cache off;
-  proxy_http_version 1.1;
   proxy_read_timeout 3600s;
   proxy_send_timeout 3600s;
   ```
