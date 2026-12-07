@@ -1242,7 +1242,8 @@ def record_elicitation(prompt: str, outcome: str, reason: str = "none") -> None:
         reason: Why a message_only fallback happened — "no_elicit_attr" (the
             context exposes no elicit()), "not_implemented" (the client declined
             the capability), or "error" (elicit raised). "none" for the three
-            real outcomes. mcp 2.x adds "no_back_channel".
+            real outcomes. mcp 2.x adds "no_back_channel", and "not_declared"
+            (the client's capabilities omit elicitation, so it is not asked).
     """
     mcp_elicitation_total.labels(prompt=prompt, outcome=outcome, reason=reason).inc()
 

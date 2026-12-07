@@ -94,6 +94,23 @@ async def _run_elicit(
         record_elicitation(prompt, "message_only", "no_elicit_attr")
         return "message_only", None
 
+    # A client that did not declare elicitation may never answer the request
+    # (Gemini doesn't), so the tool call hangs until the client times out.
+    # Without a back-channel elicit() raises at once, reported below instead.
+    session = getattr(ctx, "session", None)
+    caps = getattr(session, "client_capabilities", None)
+    if (
+        caps is not None
+        and getattr(caps, "elicitation", None) is None
+        and getattr(session, "can_send_request", True)
+    ):
+        logger.debug(
+            "Client did not declare elicitation — message_only fallback (%s)",
+            prompt,
+        )
+        record_elicitation(prompt, "message_only", "not_declared")
+        return "message_only", None
+
     try:
         result = await ctx.elicit(message=message, schema=schema)
     except NoBackChannelError:
