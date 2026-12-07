@@ -98,6 +98,8 @@ ALL_SUPPORTED_SCOPES: frozenset[str] = frozenset(
         "collectives.write",
         "shopping_list.read",
         "shopping_list.write",
+        "pantry.read",
+        "pantry.write",
         "whiteboard.read",
         "lucarne.read",
         "lucarne.write",
