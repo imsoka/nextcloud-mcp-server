@@ -25,7 +25,7 @@ services:
       NEXTCLOUD_VERIFY_SSL: "true"
       TOKEN_STORAGE_DB: /app/data/tokens.db
     volumes:
-      # CasaOS turns a named volume into a bind of "/" (seen on CasaOS 0.4), so
+      # CasaOS turns a named volume into a bind of "/", so
       # bind an explicit dir. Create it as uid 1000 (the image's appuser) first:
       #   mkdir /DATA/AppData/nextcloud-mcp   (as a uid-1000 user, or chown 1000)
       - type: bind
