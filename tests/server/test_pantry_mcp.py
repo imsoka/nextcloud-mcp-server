@@ -98,3 +98,112 @@ async def test_mcp_pantry_unknown_checklist_lists_the_candidates(
 
     assert result.is_error is True
     assert list_name in result.content[0].text
+
+
+@pytest.fixture
+async def pantry_store(nc_client: NextcloudClient, pantry_list):
+    """A store in the test house; aborts any trip the test leaves open."""
+    house_id, _ = pantry_list
+    store = await nc_client.pantry._ocs(
+        "POST", f"/houses/{house_id}/stores", json={"name": "Bonpreu"}
+    )
+    yield store
+    # One open trip per user across every house: a failed test must not leave
+    # one behind for the next.
+    try:
+        session = await nc_client.pantry.get_current_session()
+        if session:
+            await nc_client.pantry.abort_session(session["houseId"], session["id"])
+    except Exception as e:
+        logger.warning("Failed to cancel a leftover Pantry shopping trip: %s", e)
+
+
+async def test_mcp_pantry_shopping_mode_round_trip(
+    nc_mcp_client: ClientSession, pantry_list, pantry_store
+):
+    """Start a trip at a store, check with a price, skip, review, close."""
+    house_id, list_name = pantry_list
+    where = {"house": str(house_id), "checklist": list_name}
+    await nc_mcp_client.call_tool(
+        "nc_pantry_add_items",
+        {**where, "items": [{"name": "milk"}, {"name": "eggs"}, {"name": "salt"}]},
+    )
+
+    idle = _payload(
+        await nc_mcp_client.call_tool("nc_pantry_shopping", {"house": str(house_id)})
+    )
+    assert idle["active"] is False
+    assert [s["name"] for s in idle["stores"]] == ["Bonpreu"]
+
+    started = _payload(
+        await nc_mcp_client.call_tool(
+            "nc_pantry_shopping",
+            {"action": "start", "house": str(house_id), "stores": ["bonpreu"]},
+        )
+    )
+    assert started["active_store"]["id"] == pantry_store["id"]
+    # Items with no store are included by default.
+    assert {i["name"] for i in started["to_buy"]} == {"milk", "eggs", "salt"}
+
+    again = _payload(
+        await nc_mcp_client.call_tool(
+            "nc_pantry_shopping", {"action": "start", "house": str(house_id)}
+        )
+    )
+    assert (again["resumed"], again["trip"]["id"]) == (True, started["trip"]["id"])
+
+    marked = _payload(
+        await nc_mcp_client.call_tool(
+            "nc_pantry_shopping_mark",
+            {"items": [{"item": "milk", "price": 1.2}, {"item": "eggs"}]},
+        )
+    )
+    assert marked["priced"] and marked["price_store_id"] == pantry_store["id"]
+    assert marked["remaining_count"] == 1
+
+    skipped = _payload(
+        await nc_mcp_client.call_tool(
+            "nc_pantry_shopping_mark", {"items": [{"item": "salt"}], "action": "skip"}
+        )
+    )
+    assert skipped["remaining_count"] == 0
+
+    review = _payload(await nc_mcp_client.call_tool("nc_pantry_shopping_finish", {}))
+    assert review["status"] == "open"
+    assert review["grand_total"] == [{"currency": "EUR", "min": 1.2, "max": 1.2}]
+    assert review["stores"][0]["no_price_count"] == 1
+
+    closed = _payload(
+        await nc_mcp_client.call_tool(
+            "nc_pantry_shopping_finish",
+            {"action": "close", "paid": [{"amount": 3.5}]},
+        )
+    )
+    assert closed["status"] == "closed"
+
+    pending = _payload(await nc_mcp_client.call_tool("nc_pantry_get_items", where))
+    assert [i["name"] for i in pending["items"]] == ["salt"]
+
+
+async def test_mcp_pantry_shopping_cancel_checks_nothing_off(
+    nc_mcp_client: ClientSession, pantry_list, pantry_store
+):
+    house_id, list_name = pantry_list
+    where = {"house": str(house_id), "checklist": list_name}
+    await nc_mcp_client.call_tool(
+        "nc_pantry_add_items", {**where, "items": [{"name": "milk"}]}
+    )
+    await nc_mcp_client.call_tool(
+        "nc_pantry_shopping", {"action": "start", "house": str(house_id)}
+    )
+    await nc_mcp_client.call_tool(
+        "nc_pantry_shopping_mark", {"items": [{"item": "milk"}]}
+    )
+
+    cancelled = _payload(
+        await nc_mcp_client.call_tool("nc_pantry_shopping_finish", {"action": "cancel"})
+    )
+
+    assert cancelled["status"] == "cancelled"
+    pending = _payload(await nc_mcp_client.call_tool("nc_pantry_get_items", where))
+    assert [i["name"] for i in pending["items"]] == ["milk"]

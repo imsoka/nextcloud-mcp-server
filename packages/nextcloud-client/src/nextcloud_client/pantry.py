@@ -1,8 +1,8 @@
 """Client for the Nextcloud Pantry app (``pantry``).
 
-Covers houses, checklists, categories and checklist items: what a household
-shopping list needs. Inventories, templates, photos, notes, stores and shopping
-sessions are deliberately not wrapped yet.
+Covers houses, checklists, categories, checklist items, stores and shopping
+sessions (shopping mode): what a household shopping list needs. Inventories,
+templates, photos and notes are deliberately not wrapped yet.
 
 See https://github.com/chenasraf/nextcloud-pantry (``openapi.json``).
 """
@@ -140,3 +140,125 @@ class PantryClient(BaseNextcloudClient):
             f"/houses/{house_id}/items/batch/delete",
             json={"itemIds": item_ids, "permanent": False},
         )
+
+    # --- Stores ---
+
+    async def get_stores(self, house_id: int) -> list[dict[str, Any]]:
+        """Get the stores of a house, in the house's own order."""
+        return await self._ocs(
+            "GET", f"/houses/{house_id}/stores", params={"limit": MAX_PAGE}
+        )
+
+    # --- Shopping sessions (shopping mode) ---
+    #
+    # A user has at most one live session, across every house. Items checked
+    # on a session are only checked off their checklist when it is closed.
+
+    def _session(self, house_id: int, session_id: int) -> str:
+        return f"/houses/{house_id}/shopping/sessions/{session_id}"
+
+    async def get_current_session(self) -> dict[str, Any] | None:
+        """Get the user's live shopping session, in any house, or ``None``."""
+        return await self._ocs("GET", "/shopping/sessions/current")
+
+    async def start_session(
+        self,
+        house_id: int,
+        list_ids: list[int],
+        store_ids: list[int],
+        include_unassigned: bool = True,
+        all_stores: bool = False,
+    ) -> dict[str, Any]:
+        """Start a shopping session over ``list_ids``, visiting ``store_ids`` in order.
+
+        Raises:
+            HTTPStatusError: 409 when the user already has a live session. Its
+                body carries that session, so the caller can offer to resume it.
+        """
+        return await self._ocs(
+            "POST",
+            f"/houses/{house_id}/shopping/sessions",
+            json={
+                "listIds": list_ids,
+                "storeIds": store_ids,
+                "includeUnassigned": include_unassigned,
+                "allStores": all_stores,
+            },
+        )
+
+    async def advance_session(
+        self, house_id: int, session_id: int, store_id: int
+    ) -> dict[str, Any]:
+        """Make ``store_id``, one of the session's stores, the active one."""
+        return await self._ocs(
+            "POST",
+            f"{self._session(house_id, session_id)}/advance",
+            json={"storeId": store_id},
+        )
+
+    async def get_session_items(
+        self, house_id: int, session_id: int
+    ) -> list[dict[str, Any]]:
+        """Get what is still to buy: unchecked items narrowed to the active store."""
+        return await self._ocs("GET", f"{self._session(house_id, session_id)}/items")
+
+    async def get_session_removed_items(
+        self, house_id: int, session_id: int
+    ) -> list[dict[str, Any]]:
+        """Get the items skipped on this session (still on their checklist)."""
+        return await self._ocs(
+            "GET", f"{self._session(house_id, session_id)}/items/removed"
+        )
+
+    async def set_session_item(
+        self, house_id: int, session_id: int, item_id: int, action: str
+    ) -> dict[str, Any]:
+        """Check, uncheck, skip or unskip an item on the session.
+
+        Args:
+            action: ``check``, ``uncheck``, ``skip`` or ``unskip``.
+        """
+        if action not in ("check", "uncheck", "skip", "unskip"):
+            raise ValueError(f"Unknown shopping item action: {action!r}")
+        return await self._ocs(
+            "POST", f"{self._session(house_id, session_id)}/items/{item_id}/{action}"
+        )
+
+    async def get_session_review(
+        self, house_id: int, session_id: int
+    ) -> dict[str, Any]:
+        """Get the items checked per store, with estimated totals per currency."""
+        return await self._ocs("GET", f"{self._session(house_id, session_id)}/review")
+
+    async def set_session_billed(
+        self,
+        house_id: int,
+        session_id: int,
+        total: float,
+        currency: str,
+        store_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Record what was actually paid, at one store or for the whole session."""
+        path = self._session(house_id, session_id)
+        if store_id is not None:
+            path = f"{path}/stores/{store_id}"
+        return await self._ocs(
+            "PATCH", path, json={"billedTotal": total, "billedCurrency": currency}
+        )
+
+    async def close_session(self, house_id: int, session_id: int) -> dict[str, Any]:
+        """Finish the session, checking off its lists every item checked on it.
+
+        Raises:
+            HTTPStatusError: 409 when the session was already closed.
+        """
+        # No body: ``putAway`` (inventories) defaults to an empty list.
+        return await self._ocs("POST", f"{self._session(house_id, session_id)}/close")
+
+    async def abort_session(self, house_id: int, session_id: int) -> dict[str, Any]:
+        """Cancel the session without checking anything off (Pantry 0.39+).
+
+        Raises:
+            HTTPStatusError: 409 when the session had already ended.
+        """
+        return await self._ocs("POST", f"{self._session(house_id, session_id)}/abort")
