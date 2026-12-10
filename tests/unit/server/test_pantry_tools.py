@@ -1,19 +1,26 @@
-"""Unit tests for the Pantry tools: name resolution, de-duplication, toggling."""
+"""Unit tests for the Pantry tools: name resolution, de-duplication, toggling,
+prices and shopping mode."""
 
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx2
 import pytest
 from hypothesis import assume, given
 from hypothesis import strategies as st
 from mcp.server.mcpserver import MCPServer
 from mcp.shared.exceptions import MCPError
 
-from nextcloud_mcp_server.models.pantry import PantryItemInput
+from nextcloud_mcp_server.models.pantry import (
+    PantryItemInput,
+    ShoppingMarkInput,
+    ShoppingPaidInput,
+)
 from nextcloud_mcp_server.server.pantry import (
     configure_pantry_tools,
     ingredient_to_item,
     pick,
+    with_price,
 )
 
 pytestmark = pytest.mark.unit
@@ -57,6 +64,21 @@ OPTIONS = [{"id": 1, "name": "Casa"}, {"id": 2, "name": "Casa playa"}]
 
 def test_pick_prefers_an_exact_name_over_a_partial_one():
     assert pick("house", "casa", OPTIONS)["id"] == 1
+
+
+def test_pick_ignores_accents_and_case():
+    options = [{"id": 5, "name": "Frutería"}, {"id": 6, "name": "Panadería Sol"}]
+
+    assert pick("store", "FRUTERIA", options)["id"] == 5
+    assert pick("store", "panaderia", options)["id"] == 6
+
+
+def test_pick_keeps_accents_when_they_are_all_that_tells_names_apart():
+    """Found by the property below: folding accents made "A" ambiguous."""
+    options = [{"id": 1, "name": "A"}, {"id": 2, "name": "À"}]
+
+    assert pick("list", "à", options)["id"] == 2
+    assert pick("list", "a", options)["id"] == 1
 
 
 def test_pick_takes_an_id():
@@ -284,3 +306,292 @@ async def test_recipe_ingredients_are_scaled_to_the_servings_asked(
     ]
     assert sent == [("flour", "125 g"), ("eggs", "2")]
     assert pantry.add_item.await_args_list[0].kwargs["description"] == "From: Crêpes"
+
+
+# --- prices ---
+
+
+def _price(store_id: int | None, amount: float, currency: str = "EUR") -> dict:
+    return {
+        "storeId": store_id,
+        "priceType": "set",
+        "priceMin": amount,
+        "priceMax": None,
+        "priceCurrency": currency,
+    }
+
+
+@st.composite
+def price_lists(draw) -> tuple[list[dict], int | None]:
+    """An item's prices (one per store at most) and the store to set one for."""
+    stores = draw(st.lists(st.none() | st.integers(1, 9), unique=True, max_size=5))
+    prices = [_price(s, draw(st.floats(0, 100, allow_nan=False))) for s in stores]
+    return prices, draw(st.none() | st.integers(1, 9))
+
+
+@given(case=price_lists(), amount=st.floats(0, 100, allow_nan=False))
+def test_with_price_sets_one_store_and_keeps_the_others(case, amount):
+    prices, store_id = case
+
+    result = with_price(prices, store_id, amount, "eur")
+
+    assert [p for p in result if p["storeId"] == store_id] == [_price(store_id, amount)]
+    assert [p for p in result if p["storeId"] != store_id] == [
+        p for p in prices if p["storeId"] != store_id
+    ]
+
+
+async def test_update_item_sets_a_store_price_keeping_the_rest(pantry, tools):
+    pantry.get_stores.return_value = [{"id": 4, "name": "Bonpreu"}]
+    pantry.get_items.return_value = [
+        _item(2, "milk", prices=[_price(None, 1.0), _price(4, 1.1)])
+    ]
+    pantry.update_item.return_value = _item(2, "milk")
+
+    await tools.nc_pantry_update_item(
+        "Groceries", 2, price=1.25, store="bonpreu", ctx=CTX
+    )
+
+    pantry.update_item.assert_awaited_once_with(
+        1, 3, 2, {"prices": [_price(None, 1.0), _price(4, 1.25)]}
+    )
+
+
+async def test_update_item_refuses_a_currency_without_a_price(pantry, tools):
+    with pytest.raises(MCPError, match="only go with price"):
+        await tools.nc_pantry_update_item("Groceries", 2, currency="USD", ctx=CTX)
+
+
+# --- shopping mode ---
+
+BONPREU = {"id": 4, "name": "Bonpreu"}
+FRUITERIA = {"id": 5, "name": "Frutería"}
+TRIP = {
+    "id": 8,
+    "houseId": 1,
+    "listIds": [3],
+    "activeStoreId": 4,
+    "allStores": False,
+    "includeUnassigned": True,
+    "stores": [
+        {"storeId": 4, "position": 0, "billedTotal": None, "billedCurrency": None},
+        {"storeId": 5, "position": 1, "billedTotal": None, "billedCurrency": None},
+    ],
+    "billedTotal": None,
+    "billedCurrency": None,
+}
+
+
+def _conflict(session: dict) -> httpx2.HTTPStatusError:
+    request = httpx2.Request("POST", "https://nc.example/ocs")
+    response = httpx2.Response(
+        409, json={"ocs": {"meta": {}, "data": session}}, request=request
+    )
+    return httpx2.HTTPStatusError("conflict", request=request, response=response)
+
+
+@pytest.fixture
+def shop(pantry):
+    pantry.get_stores.return_value = [BONPREU, FRUITERIA]
+    pantry.get_current_session.return_value = TRIP
+    pantry.get_session_items.return_value = [_item(1, "milk"), _item(2, "eggs")]
+    pantry.get_session_removed_items.return_value = [_item(6, "chocolate")]
+    return pantry
+
+
+async def test_view_without_a_trip_offers_the_house_stores(shop, tools):
+    shop.get_current_session.return_value = None
+
+    result = await tools.nc_pantry_shopping(ctx=CTX)
+
+    assert result.active is False
+    assert [s.name for s in result.stores] == ["Bonpreu", "Frutería"]
+    shop.start_session.assert_not_awaited()
+
+
+async def test_view_shows_the_active_store_and_what_is_left(shop, tools):
+    result = await tools.nc_pantry_shopping(ctx=CTX)
+
+    assert result.active_store is not None and result.active_store.name == "Bonpreu"
+    assert [s.name for s in result.trip.stores] == ["Bonpreu", "Frutería"]
+    assert [i.name for i in result.to_buy] == ["milk", "eggs"]
+    assert [i.name for i in result.skipped] == ["chocolate"]
+
+
+async def test_start_resumes_an_open_trip_instead_of_failing(shop, tools):
+    result = await tools.nc_pantry_shopping(
+        action="start", stores=["Frutería"], ctx=CTX
+    )
+
+    assert (result.resumed, result.trip.id) == (True, 8)
+    shop.start_session.assert_not_awaited()
+
+
+async def test_start_resolves_stores_in_order_over_every_list(shop, tools):
+    shop.get_current_session.return_value = None
+    shop.get_lists.return_value = [
+        GROCERIES,
+        {"id": 7, "houseId": 1, "name": "Farmacia"},
+    ]
+    shop.start_session.return_value = TRIP
+
+    result = await tools.nc_pantry_shopping(
+        action="start", stores=["fruteria", "bonpreu"], ctx=CTX
+    )
+
+    assert result.resumed is False
+    shop.start_session.assert_awaited_once_with(
+        1, [3, 7], [5, 4], include_unassigned=True, all_stores=False
+    )
+
+
+async def test_start_takes_over_a_trip_opened_meanwhile(shop, tools):
+    shop.get_current_session.return_value = None
+    shop.start_session.side_effect = _conflict(TRIP)
+
+    result = await tools.nc_pantry_shopping(action="start", ctx=CTX)
+
+    assert (result.resumed, result.trip.id) == (True, 8)
+
+
+async def test_switch_store_only_goes_to_a_store_on_the_trip(shop, tools):
+    shop.get_stores.return_value = [BONPREU, FRUITERIA, {"id": 9, "name": "Lidl"}]
+    shop.advance_session.return_value = {**TRIP, "activeStoreId": 5}
+
+    with pytest.raises(MCPError, match="No store matches 'lidl'"):
+        await tools.nc_pantry_shopping(action="switch_store", store="lidl", ctx=CTX)
+    result = await tools.nc_pantry_shopping(
+        action="switch_store", store="FRUTERIA", ctx=CTX
+    )
+
+    shop.advance_session.assert_awaited_once_with(1, 8, 5)
+    assert result.active_store is not None and result.active_store.id == 5
+
+
+async def test_mark_checks_items_and_saves_prices_at_the_active_store(shop, tools):
+    shop.get_session_items.side_effect = [
+        [_item(1, "milk", prices=[_price(None, 1.0)]), _item(2, "eggs")],
+        [_item(2, "eggs")],
+    ]
+    shop.update_item.return_value = _item(1, "milk")
+
+    result = await tools.nc_pantry_shopping_mark(
+        [
+            ShoppingMarkInput(item="Milk", price=1.2),
+            ShoppingMarkInput(item="bread"),
+        ],
+        ctx=CTX,
+    )
+
+    shop.set_session_item.assert_awaited_once_with(1, 8, 1, "check")
+    shop.update_item.assert_awaited_once_with(
+        1, 3, 1, {"prices": [_price(None, 1.0), _price(4, 1.2)]}
+    )
+    assert [i.id for i in result.items] == [1]
+    assert (result.priced, result.price_store_id) == ([1], 4)
+    assert len(result.not_found) == 1 and "bread" in result.not_found[0]
+    assert result.remaining_count == 1
+
+
+async def test_mark_restore_looks_in_the_skipped_items(shop, tools):
+    result = await tools.nc_pantry_shopping_mark(
+        [ShoppingMarkInput(item="chocolate")], action="restore", ctx=CTX
+    )
+
+    shop.set_session_item.assert_awaited_once_with(1, 8, 6, "unskip")
+    assert result.action == "restore"
+
+
+async def test_mark_refuses_a_price_on_anything_but_check(shop, tools):
+    with pytest.raises(MCPError, match="only goes with action 'check'"):
+        await tools.nc_pantry_shopping_mark(
+            [ShoppingMarkInput(item="milk", price=1)], action="skip", ctx=CTX
+        )
+
+
+async def test_mark_without_an_open_trip_says_how_to_start_one(shop, tools):
+    shop.get_current_session.return_value = None
+
+    with pytest.raises(MCPError, match="No shopping trip is open"):
+        await tools.nc_pantry_shopping_mark([ShoppingMarkInput(item="milk")], ctx=CTX)
+
+
+REVIEW = {
+    "stores": [
+        {
+            "storeId": 4,
+            "items": [_item(1, "milk", prices=[_price(4, 1.2)])],
+            "estimate": [{"currency": "EUR", "min": 1.2, "max": 1.2}],
+            "noPriceCount": 0,
+            "billedTotal": None,
+            "billedCurrency": None,
+        }
+    ],
+    "grandTotal": [{"currency": "EUR", "min": 1.2, "max": 1.2}],
+    "uncheckedCount": 1,
+}
+
+
+async def test_review_changes_nothing(shop, tools):
+    shop.get_session_review.return_value = REVIEW
+
+    result = await tools.nc_pantry_shopping_finish(ctx=CTX)
+
+    assert result.status == "open"
+    assert result.stores[0].store_name == "Bonpreu"
+    assert result.grand_total[0].min == pytest.approx(1.2)
+    shop.close_session.assert_not_awaited()
+    shop.set_session_billed.assert_not_awaited()
+
+
+async def test_close_records_what_was_paid_then_closes(shop, tools):
+    one_store = {**TRIP, "stores": TRIP["stores"][:1]}
+    shop.get_current_session.return_value = one_store
+    shop.get_session_review.return_value = REVIEW
+    shop.set_session_billed.return_value = one_store
+    shop.close_session.return_value = {**one_store, "closedAt": 1}
+
+    result = await tools.nc_pantry_shopping_finish(
+        action="close", paid=[ShoppingPaidInput(amount=14.3)], ctx=CTX
+    )
+
+    shop.set_session_billed.assert_awaited_once_with(1, 8, 14.3, "EUR", 4)
+    shop.close_session.assert_awaited_once_with(1, 8)
+    assert result.status == "closed"
+
+
+async def test_paid_without_a_store_on_a_two_store_trip_is_for_the_whole_trip(
+    shop, tools
+):
+    shop.get_session_review.return_value = REVIEW
+    shop.set_session_billed.return_value = {**TRIP, "billedTotal": 30.0}
+    shop.close_session.return_value = {**TRIP, "billedTotal": 30.0}
+
+    result = await tools.nc_pantry_shopping_finish(
+        action="close", paid=[ShoppingPaidInput(amount=30)], ctx=CTX
+    )
+
+    shop.set_session_billed.assert_awaited_once_with(1, 8, 30, "EUR", None)
+    assert result.paid == pytest.approx(30.0)
+
+
+async def test_paid_goes_only_with_close(shop, tools):
+    with pytest.raises(MCPError, match="only goes with action 'close'"):
+        await tools.nc_pantry_shopping_finish(
+            paid=[ShoppingPaidInput(amount=3)], ctx=CTX
+        )
+
+
+async def test_cancel_ends_the_trip_without_a_review(shop, tools):
+    result = await tools.nc_pantry_shopping_finish(action="cancel", ctx=CTX)
+
+    shop.abort_session.assert_awaited_once_with(1, 8)
+    shop.get_session_review.assert_not_awaited()
+    assert result.status == "cancelled"
+
+
+async def test_cancel_of_a_trip_that_already_ended_says_so(shop, tools):
+    shop.abort_session.side_effect = _conflict(TRIP)
+
+    with pytest.raises(MCPError, match="had already ended"):
+        await tools.nc_pantry_shopping_finish(action="cancel", ctx=CTX)

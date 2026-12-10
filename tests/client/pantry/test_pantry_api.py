@@ -109,3 +109,85 @@ async def test_delete_items_moves_them_to_the_trash(mocker):
         "itemIds": [42, 7],
         "permanent": False,
     }
+
+
+# --- Stores and shopping sessions ---
+
+SESSION = {"id": 8, "houseId": 1, "activeStoreId": 4, "stores": []}
+TRIP = f"{API}/houses/1/shopping/sessions/8"
+
+
+async def test_get_stores_asks_for_the_largest_page(mocker):
+    client, make_request = _client(mocker, [{"id": 4, "name": "Bonpreu"}])
+
+    await client.get_stores(1)
+
+    assert make_request.call_args.args == ("GET", f"{API}/houses/1/stores")
+    assert make_request.call_args.kwargs["params"] == {"limit": 500}
+
+
+async def test_get_current_session_is_global_and_may_be_null(mocker):
+    client, make_request = _client(mocker, None)
+
+    assert await client.get_current_session() is None
+    assert make_request.call_args.args == ("GET", f"{API}/shopping/sessions/current")
+
+
+async def test_start_session_sends_lists_and_stores_in_order(mocker):
+    client, make_request = _client(mocker, SESSION)
+
+    await client.start_session(1, [3], [5, 4], include_unassigned=False)
+
+    assert make_request.call_args.args == ("POST", f"{API}/houses/1/shopping/sessions")
+    assert make_request.call_args.kwargs["json"] == {
+        "listIds": [3],
+        "storeIds": [5, 4],
+        "includeUnassigned": False,
+        "allStores": False,
+    }
+
+
+@pytest.mark.parametrize(
+    ("call", "method", "path", "body"),
+    [
+        (lambda c: c.advance_session(1, 8, 5), "POST", "/advance", {"storeId": 5}),
+        (lambda c: c.get_session_items(1, 8), "GET", "/items", None),
+        (lambda c: c.get_session_removed_items(1, 8), "GET", "/items/removed", None),
+        (
+            lambda c: c.set_session_item(1, 8, 42, "skip"),
+            "POST",
+            "/items/42/skip",
+            None,
+        ),
+        (lambda c: c.get_session_review(1, 8), "GET", "/review", None),
+        (lambda c: c.close_session(1, 8), "POST", "/close", None),
+        (lambda c: c.abort_session(1, 8), "POST", "/abort", None),
+        (
+            lambda c: c.set_session_billed(1, 8, 12.5, "EUR"),
+            "PATCH",
+            "",
+            {"billedTotal": 12.5, "billedCurrency": "EUR"},
+        ),
+        (
+            lambda c: c.set_session_billed(1, 8, 12.5, "EUR", store_id=4),
+            "PATCH",
+            "/stores/4",
+            {"billedTotal": 12.5, "billedCurrency": "EUR"},
+        ),
+    ],
+)
+async def test_session_routes(mocker, call, method, path, body):
+    client, make_request = _client(mocker, SESSION)
+
+    await call(client)
+
+    assert make_request.call_args.args == (method, f"{TRIP}{path}")
+    assert make_request.call_args.kwargs.get("json") == body
+
+
+async def test_set_session_item_refuses_an_unknown_action(mocker):
+    client, make_request = _client(mocker, SESSION)
+
+    with pytest.raises(ValueError, match="Unknown shopping item action"):
+        await client.set_session_item(1, 8, 42, "buy")
+    make_request.assert_not_called()
