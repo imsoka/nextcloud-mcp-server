@@ -168,10 +168,18 @@ async def test_mcp_pantry_shopping_mode_round_trip(
     )
     assert skipped["remaining_count"] == 0
 
+    impulse = _payload(
+        await nc_mcp_client.call_tool(
+            "nc_pantry_shopping_mark",
+            {"items": [{"item": "bread"}], "add_missing": True},
+        )
+    )
+    assert len(impulse["added_ids"]) == 1 and impulse["not_found"] == []
+
     review = _payload(await nc_mcp_client.call_tool("nc_pantry_shopping_finish", {}))
     assert review["status"] == "open"
     assert review["grand_total"] == [{"currency": "EUR", "min": 1.2, "max": 1.2}]
-    assert review["stores"][0]["no_price_count"] == 1
+    assert review["stores"][0]["no_price_count"] == 2  # eggs and bread
 
     closed = _payload(
         await nc_mcp_client.call_tool(
