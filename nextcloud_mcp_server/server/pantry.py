@@ -46,6 +46,9 @@ from nextcloud_mcp_server.models.pantry import (
     PantryStore,
     PantryTripStore,
     RemovePantryItemsResponse,
+    ShoppingAction,
+    ShoppingFinishAction,
+    ShoppingMarkAction,
     ShoppingMarkInput,
     ShoppingPaidInput,
 )
@@ -270,8 +273,8 @@ async def _add_items(
 
 DEFAULT_CURRENCY = "EUR"
 _PRICE_KEYS = ("storeId", "priceType", "priceMin", "priceMax", "priceCurrency")
-#: The tool's action names, mapped to Pantry's item routes.
-_ITEM_ROUTES = {
+#: The mark actions, mapped to Pantry's item routes.
+_ITEM_ROUTES: dict[ShoppingMarkAction, str] = {
     "check": "check",
     "uncheck": "uncheck",
     "skip": "skip",
@@ -369,7 +372,7 @@ async def _trip_view(
 
 
 async def _mark_candidates(
-    client: NextcloudClient, house_id: int, session_id: int, action: str
+    client: NextcloudClient, house_id: int, session_id: int, action: ShoppingMarkAction
 ) -> list[dict[str, Any]]:
     """The items ``action`` can apply to: what it can find them by name in."""
     with _pantry_errors(f"listing the items of shopping trip {session_id}"):
@@ -787,7 +790,7 @@ def configure_pantry_tools(mcp: MCPServer):
     @instrument_tool
     async def nc_pantry_shopping(
         ctx: Context,
-        action: Literal["view", "start", "switch_store"] = "view",
+        action: ShoppingAction = "view",
         house: str | None = None,
         checklists: list[str] | None = None,
         stores: list[str] | None = None,
@@ -899,7 +902,7 @@ def configure_pantry_tools(mcp: MCPServer):
     async def nc_pantry_shopping_mark(
         items: list[ShoppingMarkInput],
         ctx: Context,
-        action: Literal["check", "uncheck", "skip", "restore"] = "check",
+        action: ShoppingMarkAction = "check",
         currency: str = DEFAULT_CURRENCY,
     ) -> PantryShoppingMarkResponse:
         """Check, uncheck, skip or restore items on the open shopping trip.
@@ -988,7 +991,7 @@ def configure_pantry_tools(mcp: MCPServer):
     @instrument_tool
     async def nc_pantry_shopping_finish(
         ctx: Context,
-        action: Literal["review", "close", "cancel"] = "review",
+        action: ShoppingFinishAction = "review",
         paid: list[ShoppingPaidInput] | None = None,
         currency: str = DEFAULT_CURRENCY,
     ) -> PantryShoppingFinishResponse:

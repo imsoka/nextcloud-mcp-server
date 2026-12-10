@@ -11,6 +11,12 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .base import BaseResponse
 
+# The actions of the three shopping-mode tools, kept as closed sets so the
+# client sees the choices in the tool schema rather than guessing free text.
+ShoppingAction = Literal["view", "start", "switch_store"]
+ShoppingMarkAction = Literal["check", "uncheck", "skip", "restore"]
+ShoppingFinishAction = Literal["review", "close", "cancel"]
+
 
 class PantryHouse(BaseModel):
     """A Pantry house: the household that owns lists, categories and items."""
@@ -312,9 +318,7 @@ class PantryShoppingMarkResponse(BaseResponse):
 
     house_id: int = Field(description="ID of the house")
     trip_id: int = Field(description="ID of the shopping trip")
-    action: Literal["check", "uncheck", "skip", "restore"] = Field(
-        description="What was done to the items"
-    )
+    action: ShoppingMarkAction = Field(description="What was done to the items")
     items: list[PantryShoppingItem] = Field(description="Items acted on")
     priced: list[int] = Field(
         default_factory=list, description="IDs of the items whose price was saved"
