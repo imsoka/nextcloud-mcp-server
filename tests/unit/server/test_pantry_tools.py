@@ -493,6 +493,48 @@ async def test_mark_checks_items_and_saves_prices_at_the_active_store(shop, tool
     assert result.remaining_count == 1
 
 
+async def test_add_missing_adds_an_impulse_buy_and_checks_it(shop, tools):
+    """Not on the trip: added to the trip's only list, then checked and priced."""
+    shop.get_items.side_effect = [
+        [],  # _add_items: what is already on the list
+        [_item(9, "pan", prices=[_price(5, 2.0)])],  # re-read after adding
+    ]
+    shop.add_item.return_value = _item(9, "pan")
+    shop.update_item.return_value = _item(9, "pan")
+
+    result = await tools.nc_pantry_shopping_mark(
+        [ShoppingMarkInput(item="pan", price=1.1), ShoppingMarkInput(item="milk")],
+        add_missing=True,
+        ctx=CTX,
+    )
+
+    assert shop.add_item.await_args.kwargs["name"] == "pan"
+    assert [c.args[2] for c in shop.set_session_item.await_args_list] == [1, 9]
+    # The price at another store survives.
+    shop.update_item.assert_awaited_once_with(
+        1, 3, 9, {"prices": [_price(5, 2.0), _price(4, 1.1)]}
+    )
+    assert (result.added_ids, result.not_found) == ([9], [])
+
+
+async def test_add_missing_on_a_multi_list_trip_asks_which_list(shop, tools):
+    shop.get_current_session.return_value = {**TRIP, "listIds": [3, 7]}
+
+    result = await tools.nc_pantry_shopping_mark(
+        [ShoppingMarkInput(item="pan")], add_missing=True, ctx=CTX
+    )
+
+    shop.add_item.assert_not_awaited()
+    assert "Say which checklist" in result.not_found[0]
+
+
+async def test_add_missing_only_goes_with_check(shop, tools):
+    with pytest.raises(MCPError, match="add_missing only goes with action 'check'"):
+        await tools.nc_pantry_shopping_mark(
+            [ShoppingMarkInput(item="pan")], action="skip", add_missing=True, ctx=CTX
+        )
+
+
 async def test_mark_restore_looks_in_the_skipped_items(shop, tools):
     result = await tools.nc_pantry_shopping_mark(
         [ShoppingMarkInput(item="chocolate")], action="restore", ctx=CTX

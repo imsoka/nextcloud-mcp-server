@@ -158,7 +158,11 @@ class PantryShoppingTrip(BaseModel):
 class ShoppingMarkInput(BaseModel):
     """One item to act on during a shopping trip."""
 
-    item: str = Field(min_length=1, description="Item name (as on the list) or item ID")
+    item: str = Field(
+        min_length=1,
+        max_length=255,  # Pantry's name column, for items add_missing creates
+        description="Item name (as on the list) or item ID",
+    )
     price: float | None = Field(
         None,
         ge=0,
@@ -325,6 +329,10 @@ class PantryShoppingMarkResponse(BaseResponse):
     )
     price_store_id: int | None = Field(
         None, description="Store the prices were saved for (null = any store)"
+    )
+    added_ids: list[int] = Field(
+        default_factory=list,
+        description="IDs of the items added to a checklist by add_missing",
     )
     not_found: list[str] = Field(
         default_factory=list,

@@ -384,6 +384,19 @@ async def _mark_candidates(
         return await client.pantry.get_session_items(house_id, session_id)
 
 
+async def _trip_list(
+    client: NextcloudClient, session: dict[str, Any], checklist: str | None
+) -> int | None:
+    """The trip checklist to add missing items to, or ``None`` when ambiguous."""
+    list_ids = session.get("listIds") or []
+    if checklist is None:
+        return list_ids[0] if len(list_ids) == 1 else None
+    house_id = session["houseId"]
+    with _pantry_errors(f"listing checklists of house {house_id}"):
+        lists = await client.pantry.get_lists(house_id)
+    return pick("checklist", checklist, [x for x in lists if x["id"] in list_ids])["id"]
+
+
 def _review(review: dict[str, Any], stores: list[dict]) -> dict[str, Any]:
     """Pantry's trip review as ``PantryShoppingFinishResponse`` fields."""
     names = {s["id"]: s["name"] for s in stores}
@@ -904,6 +917,8 @@ def configure_pantry_tools(mcp: MCPServer):
         ctx: Context,
         action: ShoppingMarkAction = "check",
         currency: str = DEFAULT_CURRENCY,
+        add_missing: bool = False,
+        checklist: str | None = None,
     ) -> PantryShoppingMarkResponse:
         """Check, uncheck, skip or restore items on the open shopping trip.
 
@@ -922,15 +937,26 @@ def configure_pantry_tools(mcp: MCPServer):
         - ``skip``: leave it out of this trip only. It stays on its list.
         - ``restore``: bring a skipped item back.
 
+        With ``add_missing``, an item bought on impulse that is not on the trip
+        is added to ``checklist`` (as ``nc_pantry_add_items`` would, so one
+        already on the list is reused) and checked in the same call. Those come
+        back in ``added_ids``.
+
         Args:
             items: Items to act on. Only ``item`` is required.
             action: What to do to every item given.
             currency: Currency code of the prices. Defaults to EUR.
+            add_missing: For ``check``: add items not on the trip to a
+                checklist, then check them.
+            checklist: For ``add_missing``: checklist name or ID to add them
+                to. Omit it when the trip covers a single checklist.
         """
         if not items:
             raise MCPError(code=-1, message="No items given")
         if action != "check" and any(i.price is not None for i in items):
             raise MCPError(code=-1, message="A price only goes with action 'check'")
+        if action != "check" and add_missing:
+            raise MCPError(code=-1, message="add_missing only goes with action 'check'")
 
         client = await get_client(ctx)
         session = await _open_trip(client)
@@ -938,17 +964,56 @@ def configure_pantry_tools(mcp: MCPServer):
         candidates = await _mark_candidates(client, house_id, session_id, action)
         price_store = session.get("activeStoreId")
 
-        acted: dict[int, dict[str, Any]] = {}
-        priced: list[int] = []
+        resolved: list[tuple[ShoppingMarkInput, dict[str, Any]]] = []
+        missing: list[ShoppingMarkInput] = []
         not_found: list[str] = []
         for wanted in items:
             matches = _matches(wanted.item, candidates)
-            if len(matches) != 1:
+            if len(matches) == 1:
+                resolved.append((wanted, matches[0]))
+            elif not matches and add_missing:
+                missing.append(wanted)
+            else:
                 not_found.append(
                     _no_single_match("item", wanted.item, matches, candidates)
                 )
-                continue
-            item = matches[0]
+
+        added_ids: list[int] = []
+        if missing:
+            list_id = await _trip_list(client, session, checklist)
+            if list_id is None:
+                not_found.extend(
+                    f"'{w.item}' is not on the trip. Say which checklist to add it to"
+                    for w in missing
+                )
+            else:
+                added = await _add_items(
+                    client,
+                    house_id,
+                    list_id,
+                    [PantryItemInput(name=w.item.strip()) for w in missing],
+                )
+                # _add_items reuses an item already on the list (pending or
+                # done), so each name maps to exactly one item.
+                by_name = {
+                    i.name.strip().casefold(): i.id
+                    for i in [*added.added, *added.reopened, *added.skipped]
+                }
+                # Re-read them whole: the models drop ``prices``, which a price
+                # write must send back for the other stores.
+                with _pantry_errors(f"listing items of checklist {list_id}"):
+                    raw = {
+                        i["id"]: i
+                        for i in await client.pantry.get_items(house_id, list_id)
+                    }
+                for wanted in missing:
+                    item_id = by_name[wanted.item.strip().casefold()]
+                    added_ids.append(item_id)
+                    resolved.append((wanted, raw[item_id]))
+
+        acted: dict[int, dict[str, Any]] = {}
+        priced: list[int] = []
+        for wanted, item in resolved:
             progress = f"({len(acted)} of {len(items)} already done)"
             with _pantry_errors(f"marking '{item['name']}' {progress}"):
                 if item["id"] not in acted:
@@ -974,6 +1039,7 @@ def configure_pantry_tools(mcp: MCPServer):
             items=[PantryShoppingItem(**i) for i in acted.values()],
             priced=priced,
             price_store_id=price_store if priced else None,
+            added_ids=list(dict.fromkeys(added_ids)),
             not_found=not_found,
             remaining_count=len(remaining),
         )
