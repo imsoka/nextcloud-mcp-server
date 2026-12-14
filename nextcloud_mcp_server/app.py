@@ -30,6 +30,7 @@ from opentelemetry.instrumentation.httpx import (
 )
 from pydantic import AnyHttpUrl
 from starlette.applications import Starlette
+from starlette.datastructures import Headers
 from starlette.middleware.authentication import AuthenticationMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.cors import CORSMiddleware
@@ -107,7 +108,7 @@ from nextcloud_mcp_server.config_validators import (
 from nextcloud_mcp_server.errors import NextcloudMCPServer
 from nextcloud_mcp_server.features import semantic_installed
 from nextcloud_mcp_server.http import nextcloud_client_from_env, nextcloud_httpx_client
-from nextcloud_mcp_server.models.auth import ALL_SUPPORTED_SCOPES
+from nextcloud_mcp_server.models.auth import CORE_SCOPES
 from nextcloud_mcp_server.observability import (
     ObservabilityMiddleware,
     setup_metrics,
@@ -121,9 +122,11 @@ from nextcloud_mcp_server.observability.metrics import (
 )
 from nextcloud_mcp_server.observability.readiness import ReadinessCache
 from nextcloud_mcp_server.plugins import (
+    check_plugins,
     load_plugins,
     plugin_routes,
     register_plugin_tools,
+    register_plugin_views,
 )
 from nextcloud_mcp_server.retry import retry_on_transient
 from nextcloud_mcp_server.server import (
@@ -138,8 +141,8 @@ from nextcloud_mcp_server.server.tag_exclusion import log_allowlist_mode
 from nextcloud_mcp_server.utils.parsing import split_csv
 
 # The vector/semantic-search stack (vector/, search/, document_processors/,
-# admin/payload_backfill, api/{visualization,vector_sync,sar}, server/{semantic,
-# sar}) is NEVER imported at module level here. It pulls in optional heavy
+# admin/payload_backfill, api/{visualization,vector_sync}, server/semantic)
+# is NEVER imported at module level here. It pulls in optional heavy
 # dependencies (qdrant-client, fastembed, pymupdf, provider SDKs), and the core
 # server must start without them. Each use imports it inside the branch that is
 # already gated on VECTOR_SYNC_ENABLED / a plugin being available, or via _lazy_endpoint
@@ -172,23 +175,21 @@ def build_dcr_scopes(
     required for every tool call, an omission here makes those tools
     permanently uncallable.
 
-    Derived from ALL_SUPPORTED_SCOPES rather than hand-maintained: the two were
+    Derived from CORE_SCOPES rather than hand-maintained: the two were
     a duplicated pair that silently drifted, leaving mail.send (and every mail
     scope) ungrantable in OAuth mode despite being in use. semantic.read is
     subtracted and re-added conditionally so it is advertised only when
     semantic search is enabled — subtracting is what keeps it from being
-    emitted twice now that it is a member of the vocabulary. Each plugin's
-    scopes are handled the same way: ``plugin_scopes`` holds one
-    ``(scopes, available)`` pair per installed plugin, and a plugin's scopes are
-    advertised only while it is available.
+    emitted twice now that it is a member of the vocabulary. Plugin scopes are
+    not in CORE_SCOPES (``load_plugins`` keeps them disjoint): ``plugin_scopes``
+    holds one ``(scopes, available)`` pair per installed plugin, and a plugin's
+    scopes are advertised only while it is available.
     """
-    per_plugin = list(plugin_scopes)
-    withheld = frozenset().union(*(s for s, _ in per_plugin))
     scopes = ["openid", "profile", "email"]
-    scopes += sorted(ALL_SUPPORTED_SCOPES - {"semantic.read"} - withheld)
+    scopes += sorted(CORE_SCOPES - {"semantic.read"})
     if vector_sync_enabled:
         scopes.append("semantic.read")
-    for plugin_scope_set, available in per_plugin:
+    for plugin_scope_set, available in plugin_scopes:
         if available:
             scopes += sorted(plugin_scope_set)
     if offline_access_enabled:
@@ -1619,20 +1620,21 @@ def _build_transport_security() -> TransportSecuritySettings:
     Keeping the default preserves every existing deployment's behaviour; the
     point of this is that re-enabling it no longer requires editing the source.
 
-    ``allowed_hosts``/``allowed_origins`` are only meaningful when the protection
-    is on, so an allowlist set without it is a misconfiguration worth warning
-    about rather than silently ignoring.
+    ``allowed_hosts`` is only meaningful when the protection is on, so setting
+    it without the protection is a misconfiguration worth a warning. Origin is
+    checked either way, by ``OriginCheckMiddleware``.
     """
     settings = get_settings()
     enabled = settings.mcp_dns_rebinding_protection
     hosts = split_csv(settings.mcp_allowed_hosts)
-    origins = split_csv(settings.mcp_allowed_origins)
+    # The same list OriginCheckMiddleware enforces, so the two never disagree.
+    origins = _browser_origins()
 
-    if not enabled and (hosts or origins):
+    if not enabled and hosts:
         logger.warning(
-            "MCP_ALLOWED_HOSTS/MCP_ALLOWED_ORIGINS are set but "
-            "MCP_DNS_REBINDING_PROTECTION is false, so they have no effect. "
-            "Set MCP_DNS_REBINDING_PROTECTION=true to enforce them."
+            "MCP_ALLOWED_HOSTS is set but MCP_DNS_REBINDING_PROTECTION is false, "
+            "so it has no effect. Set MCP_DNS_REBINDING_PROTECTION=true to "
+            "enforce it."
         )
 
     if enabled and not hosts:
@@ -1651,17 +1653,70 @@ def _build_transport_security() -> TransportSecuritySettings:
             "port, e.g. 'localhost:*')."
         )
 
+    if enabled and "*" in origins:
+        # The SDK matches "*" literally, so it would refuse every Origin the
+        # middleware lets through.
+        raise ValueError(
+            "A '*' origin cannot be combined with MCP_DNS_REBINDING_PROTECTION: "
+            "the MCP SDK has no origin wildcard. List the origins in "
+            "CORS_ALLOW_ORIGINS / MCP_ALLOWED_ORIGINS instead."
+        )
+
     kwargs: dict[str, Any] = {"enable_dns_rebinding_protection": enabled}
     if enabled:
         kwargs["allowed_hosts"] = hosts
-        if origins:
-            kwargs["allowed_origins"] = origins
+        kwargs["allowed_origins"] = origins
         logger.info(
             "DNS rebinding protection enabled (allowed_hosts=%s, allowed_origins=%s)",
             hosts,
-            origins or "any (Origin unset or unchecked)",
+            origins or "none (requests carrying an Origin are refused)",
         )
     return TransportSecuritySettings(**kwargs)
+
+
+def _browser_origins() -> list[str]:
+    """Origins a browser may call /mcp from: MCP_ALLOWED_ORIGINS plus CORS_ALLOW_ORIGINS."""
+    settings = get_settings()
+    return split_csv(settings.mcp_allowed_origins) + split_csv(
+        settings.cors_allow_origins
+    )
+
+
+def _origin_allowed(origin: str, allowed: list[str]) -> bool:
+    """Exact match, or a ``scheme://host:*`` entry for any port, or ``*``."""
+    return any(
+        entry in ("*", origin)
+        or (entry.endswith(":*") and origin.startswith(entry[:-1]))
+        for entry in allowed
+    )
+
+
+class OriginCheckMiddleware:
+    """Refuse /mcp requests that carry an Origin not on the allowlist (403).
+
+    The MCP Streamable HTTP transport requires this. A request with no Origin
+    (CLI and server-side clients) passes. Browsers send Origin on every POST,
+    including a DNS-rebound one, so a page the user merely visits cannot drive
+    /mcp, which in single-user BasicAuth mode has no client authentication.
+    Unlike MCP_DNS_REBINDING_PROTECTION this needs no Host allowlist, so it is
+    always on.
+    """
+
+    def __init__(self, app: ASGIApp, allowed_origins: list[str]) -> None:
+        self.app = app
+        self.allowed_origins = allowed_origins
+
+    async def __call__(
+        self, scope: StarletteScope, receive: Receive, send: Send
+    ) -> None:
+        if scope["type"] == "http" and scope["path"].startswith("/mcp"):
+            origin = Headers(scope=scope).get("origin")
+            if origin and not _origin_allowed(origin, self.allowed_origins):
+                logger.warning("Refused /mcp request from Origin %r", origin)
+                response = Response("Invalid Origin header", status_code=403)
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
 
 
 def _lazy_endpoint(module: str, name: str) -> Callable[[Request], Awaitable[Response]]:
@@ -1687,24 +1742,16 @@ def _lazy_endpoint(module: str, name: str) -> Callable[[Request], Awaitable[Resp
 
 
 def _app_extensions(settings: Settings) -> list[Apps]:
-    """MCP App views (ADR-043); each view decides whether this deployment gets it."""
-    from nextcloud_mcp_server.apps import build_apps  # noqa: PLC0415
+    """MCP App views (ADR-043): core's, then each available plugin's (ADR-044
+    §2), all registered before the extension is built. Each view decides
+    whether this deployment gets it."""
+    from nextcloud_mcp_server.apps import (  # noqa: PLC0415
+        build_apps,
+        register_core_views,
+    )
 
-    # Importing a view module registers its view and tools. Both views need the
-    # semantic extra installed (the document viewer: pymupdf and the NER gateway
-    # client; the record viewer: the chunk-context fetchers), but not vector
-    # sync enabled: without the index they render without passages.
-    for view in ("document_viewer", "record_viewer"):
-        try:
-            importlib.import_module(f"nextcloud_mcp_server.apps.{view}.tools")
-        except ModuleNotFoundError as e:
-            name = e.name or ""
-            if name == "nextcloud_mcp_server" or name.startswith(
-                "nextcloud_mcp_server."
-            ):
-                raise  # our own module missing: a bug, not a missing extra
-            logger.info("%s not offered: %s is not installed", view, e.name)
-
+    register_core_views()
+    register_plugin_views(settings)
     apps = build_apps(settings)
     return [apps] if apps.resources() else []
 
@@ -1728,10 +1775,10 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
 
     logger.info("✅ Configuration validated successfully for %s mode", mode.value)
 
-    # Load plugins now so a broken one fails startup, not every later call
-    # (e.g. /api/v1/status) -- load_plugins() caches only a success.
-    for plugin in load_plugins():
-        logger.info("Plugin installed: %s", plugin.name)
+    # Load plugins and check their settings now, so a broken or misconfigured
+    # one fails startup, not every later call (e.g. /api/v1/status) --
+    # load_plugins() caches only a success.
+    check_plugins(settings)
     logger.debug("Mode details:\\n%s", get_mode_summary(mode))
 
     # Derive helper variables for backward compatibility with existing code.
@@ -2018,8 +2065,6 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
     else:
         logger.info("Skipping semantic search tools (VECTOR_SYNC_ENABLED not set)")
 
-    register_plugin_tools(mcp, settings)
-
     # Register OAuth provisioning tools (only when offline access is enabled)
     enable_offline_access_for_tools = settings.enable_offline_access
     if oauth_enabled and enable_offline_access_for_tools:
@@ -2034,6 +2079,9 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
     if settings.enable_login_flow:
         logger.info("Registering Login Flow v2 auth tools")
         register_auth_tools(mcp)
+
+    # Plugins last, so their names are checked against every core tool.
+    register_plugin_tools(mcp, settings)
 
     # Operator-disabled tools go after the last registration (MCP App tools
     # arrived with the constructor's extensions) and before the scope filter
@@ -3373,30 +3421,26 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
 
     app.add_middleware(BaseHTTPMiddleware, dispatch=log_client_user_agent)  # type: ignore[invalid-argument-type]
 
-    # Add CORS middleware to allow browser-based clients like MCP Inspector.
-    #
-    # The default is still "*", so behaviour is unchanged — but it is now a
-    # setting rather than a literal, and the wildcard is called out at startup.
-    # "*" together with allow_credentials=True is not the permissive-but-inert
-    # combination it looks like: Starlette echoes the request's Origin back
-    # instead of "*" (a bare "*" is invalid with credentials per the CORS spec),
-    # so *any* origin may send credentialed requests. Fine behind a private
-    # network or for local Inspector use; not something to leave unexamined on a
-    # server reachable from a browser.
+    app.add_middleware(OriginCheckMiddleware, allowed_origins=_browser_origins())  # type: ignore[invalid-argument-type]
+
+    # CORS for browser-based clients such as MCP Inspector. No origin is allowed
+    # unless CORS_ALLOW_ORIGINS lists it; empty means none. A "*" entry never
+    # gets credentials: Starlette would echo the caller's Origin back with
+    # Allow-Credentials, letting any page send credentialed requests.
     cors_origins = split_csv(get_settings().cors_allow_origins)
-    if "*" in cors_origins:
+    wildcard = "*" in cors_origins
+    if wildcard:
         logger.warning(
-            "CORS allows any origin with credentials (CORS_ALLOW_ORIGINS='*'). "
-            "Set CORS_ALLOW_ORIGINS to an explicit comma-separated list if this "
-            "server is reachable from a browser."
+            "CORS_ALLOW_ORIGINS='*': any web page may call this server from a "
+            "browser. List the origins that need access instead."
         )
     app.add_middleware(
         CORSMiddleware,  # type: ignore[invalid-argument-type]
-        allow_origins=cors_origins or ["*"],
-        allow_credentials=True,
+        allow_origins=cors_origins,
+        allow_credentials=not wildcard,
         allow_methods=["*"],
         allow_headers=["*"],
-        expose_headers=["*"],
+        expose_headers=["mcp-session-id", "mcp-protocol-version", "www-authenticate"],
     )
 
     # Add observability middleware (metrics + tracing)

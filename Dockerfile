@@ -1,6 +1,6 @@
-FROM docker.io/library/python:3.14-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604
+FROM docker.io/library/python:3.14-slim-trixie@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
 
-COPY --from=ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 /uv /uvx /bin/
 
 # Install dependencies
 # 1. curl (required for container healthcheck probes)
@@ -33,9 +33,19 @@ ENV UV_PROJECT_ENVIRONMENT=/opt/venv
 WORKDIR /src
 
 COPY pyproject.toml uv.lock README.md .
-# uv resolves the workspace from every member's pyproject.toml, so the
-# nextcloud-client member's metadata is needed before the dependency layer.
+# uv resolves the workspace from every member's pyproject.toml, so each
+# member's metadata is needed before the dependency layer.
 COPY packages/nextcloud-client/pyproject.toml packages/nextcloud-client/
+# One line per plugins/<name>: a member missing here fails `uv sync --locked`.
+COPY plugins/example/pyproject.toml plugins/example/
+COPY plugins/sar/pyproject.toml plugins/sar/
+
+# In-repo plugins to install (ADR-044 §6), space-separated names of
+# plugins/<name>, each its `plugin-<name>` dependency group: e.g.
+# --build-arg PLUGINS="example". Empty, the default, is core only. An unknown
+# name fails the build (uv: group not found). Plugins from other repositories
+# build FROM this image instead (docs/installation.md).
+ARG PLUGINS=""
 
 # --no-build: every third-party dependency must arrive as a wheel, so no
 # dependency's setup.py executes at image-build time (docker:S8541). The
@@ -43,15 +53,18 @@ COPY packages/nextcloud-client/pyproject.toml packages/nextcloud-client/
 # is uv_build, which runs inside uv, and --no-build only forbids *editable*
 # installs of them, so --no-editable keeps both syncs under the flag.
 RUN uv sync --locked --no-dev --no-install-workspace --no-build --no-cache \
-    --extra semantic --extra postgres --extra observability
+    --extra semantic --extra postgres --extra observability \
+    $(for p in $PLUGINS; do printf -- '--group plugin-%s ' "$p"; done)
 
 # Explicit sources rather than `COPY . .` (docker:S6470); .dockerignore is an
 # allowlist of the same paths.
 COPY nextcloud_mcp_server/ nextcloud_mcp_server/
 COPY packages/ packages/
+COPY plugins/ plugins/
 
 RUN uv sync --locked --no-dev --no-editable --no-build --no-cache \
-    --extra semantic --extra postgres --extra observability
+    --extra semantic --extra postgres --extra observability \
+    $(for p in $PLUGINS; do printf -- '--group plugin-%s ' "$p"; done)
 
 ENV PYTHONUNBUFFERED=1
 # Dump a Python + C-level traceback to stderr on a fatal native fault

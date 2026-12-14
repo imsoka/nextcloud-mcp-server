@@ -5,6 +5,272 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.266.1 (2026-12-13)
+
+### Fix
+
+- **calendar**: only refuse clearing dtstart when the todo still recurs
+- **calendar**: allow clearing todo due/dtstart with an empty string
+
+## v0.266.0 (2026-12-13)
+
+### BREAKING CHANGE
+
+- nc_notes_search_notes changes behaviour:
+- matching is AND (every term must match) instead of OR (any term);
+- terms match as case-insensitive substrings instead of whole tokens, over
+  title, category and content;
+- results are ordered by last modified (newest first) instead of by score;
+- `score` is always null and `category` always empty in search results;
+- an empty or whitespace-only query is rejected with an error pointing to
+  nc_notes_list_notes instead of listing every note.
+
+### Feat
+
+- **notes**: back nc_notes_search_notes with the Notes Unified Search provider
+
+## v0.265.0 (2026-12-12)
+
+### Feat
+
+- **search**: add nc_search and nc_search_list_providers over Nextcloud Unified Search
+- **client**: add UnifiedSearchClient for Nextcloud's Unified Search OCS routes
+
+### Fix
+
+- **search**: keep an unexpected provider failure on its own nc_search group
+
+## v0.264.0 (2026-12-12)
+
+### BREAKING CHANGE
+
+- browser-based MCP clients (for example MCP Inspector) are
+refused by default. List their origin in CORS_ALLOW_ORIGINS, e.g.
+CORS_ALLOW_ORIGINS=http://localhost:6274. CORS_ALLOW_ORIGINS no longer
+defaults to "*", and an empty value now means no origin rather than "*".
+
+### Fix
+
+- **security**: refuse to start with a '*' origin and Host checking both on
+- **security**: refuse browser origins on /mcp and stop wildcard CORS by default
+
+## v0.263.0 (2026-12-11)
+
+### BREAKING CHANGE
+
+- in login_flow mode, MCP clients that register themselves
+on first connect (RFC 7591 through /oauth/register) are refused unless
+ENABLE_DCR=true. Set it to keep accepting them, or list the clients in
+ALLOWED_MCP_CLIENTS.
+
+### Fix
+
+- **auth**: make ENABLE_DCR govern client registration through the AS proxy
+
+## v0.262.3 (2026-12-11)
+
+### Fix
+
+- **auth**: reject unsupported RFC 8707 resource indicators on the AS proxy
+
+## v0.262.2 (2026-12-11)
+
+### Fix
+
+- **webdav**: refuse a copy or move that would overwrite excluded files
+- **webdav**: refuse copy, move and delete of a folder holding excluded files
+
+## v0.262.1 (2026-12-11)
+
+### Fix
+
+- **auth**: reject unregistered clients at /oauth/authorize when DCR is on
+
+## v0.262.0 (2026-12-11)
+
+### Feat
+
+- **pantry**: add Nextcloud Pantry app support
+
+## v0.261.0 (2026-12-11)
+
+### Feat
+
+- **talk**: show reply parents and reactions on Talk messages
+
+## v0.260.1 (2026-12-11)
+
+### Fix
+
+- **webdav**: reject '..' in the SEARCH scope
+
+## v0.260.0 (2026-12-11)
+
+### Feat
+
+- **photos**: use photos.read and photos.write scopes
+- **photos**: add tools for Nextcloud Photos albums
+
+### Refactor
+
+- **photos**: reduce complexity of tool registration
+
+## v0.259.1 (2026-12-11)
+
+### Fix
+
+- **deps**: exclude orjson from resolution
+
+## v0.259.0 (2026-12-10)
+
+### BREAKING CHANGE
+
+- the document viewer tools detect_personal_data,
+preview_changes and apply_changes are removed, and open_document no longer
+takes redact_text or review, nor returns staged_regions, review,
+detect_available or can. Use the SAR plugin's sar_open_redaction,
+sar_detect_personal_data, sar_preview_changes and sar_apply_changes, served
+only when the plugin is available (SAR_ENABLED=true, with semantic search
+and EMBEDDING_GATEWAY_URL). The modules nextcloud_mcp_server.redaction and
+nextcloud_mcp_server.providers.ner are now nextcloud_mcp_sar.redaction and
+nextcloud_mcp_sar.ner.
+
+### Feat
+
+- **sar**: redaction leaves core for the SAR plugin's own viewer
+- **sar**: redaction viewer at ui://sar/redaction-viewer.html
+
+### Fix
+
+- **viewer**: destroy pdf.js documents through their loading task
+
+## v0.258.0 (2026-12-10)
+
+### BREAKING CHANGE
+
+- the nextcloud-mcp-server package on PyPI no longer
+contains SAR: with a pip install, the sar_case_* tools, /api/v1/sar/*
+routes and sar.read/sar.write scopes are gone, SAR_ENABLED does nothing
+and /api/v1/status reports no sar_available. The published Docker image
+still includes SAR. An image built from this Dockerfile includes it only
+with --build-arg PLUGINS="sar".
+
+### Feat
+
+- **sar**: move SAR to the in-repo plugin plugins/sar
+
+## v0.257.0 (2026-12-09)
+
+### Feat
+
+- **semantic**: report consent-excluded doc types to the caller
+- **vector**: name the gate when a scan skips a doc type
+
+## v0.256.0 (2026-12-09)
+
+### Feat
+
+- **docker**: PLUGINS build argument for in-repo plugins
+
+### Fix
+
+- **ci**: keep the plugin check's comment out of the shell quoting
+
+## v0.255.0 (2026-12-09)
+
+### Feat
+
+- **plugins**: plugins contribute MCP App views; nextcloud-mcp/launch
+
+## v0.254.0 (2026-12-09)
+
+### Feat
+
+- **plugins**: add plugin_api, the stable import surface for plugins
+
+### Fix
+
+- **plugins**: keep plugin_api's TYPE_CHECKING imports
+- **plugins**: type plugin_api's lazy names; test authenticate
+- **plugins**: treat an empty plugin env var as unset; hoist supported_scopes()
+
+### Refactor
+
+- **plugins**: plugins own their OAuth scopes and settings
+
+## v0.253.0 (2026-12-09)
+
+### Feat
+
+- **mail**: fetch a mailbox's changes before listing it
+
+### Fix
+
+- **mail**: answer from the cache when the pre-list sync fails
+- **mail**: no semicolons in the nc_mail_list_messages description
+
+### Refactor
+
+- **mail**: split the first-page sync out of nc_mail_list_messages
+
+## v0.252.0 (2026-12-09)
+
+### Feat
+
+- **whiteboard**: add tools to create boards and change their elements
+
+### Refactor
+
+- **whiteboard**: resolve the SonarCloud findings on the write tools
+
+## v0.251.1 (2026-12-09)
+
+### Fix
+
+- **collectives**: Collectives tags count in EXCLUDED_TAGS / ALLOWED_TAGS
+- **collectives**: log tag-policy lookup failures with exc_info
+- **collectives**: apply EXCLUDED_TAGS / ALLOWED_TAGS to Collectives pages
+
+## v0.251.0 (2026-12-08)
+
+### Feat
+
+- **record-viewer**: open Collectives pages with open_record
+- **vector-sync**: coalesce webhook saves to one Collectives page
+- **vector-sync**: resolve a missing collective id for webhook pages
+- **vector-sync**: map Collectives-marked webhook events to collective_page tasks
+
+## v0.250.1 (2026-12-08)
+
+### Fix
+
+- **webdav**: include the base_url subpath in Destination and If: headers
+
+## v0.250.0 (2026-12-08)
+
+### Feat
+
+- **client**: retry 5xx and transport errors, with a landed check for Deck comments
+
+## v0.249.0 (2026-12-08)
+
+### BREAKING CHANGE
+
+- AccessToken.resource (and any app password stored
+under it) now key on the Nextcloud canonical UID instead of the raw
+OIDC sub/preferred_username claim on external-IdP deployments where
+they differ. Rows already provisioned under the raw claim (server/
+auth_tools.py, auth/provision_routes.py) become unreachable under the
+new key; affected users see NotProvisionedError until they
+re-provision their app password.
+
+### Fix
+
+- **auth**: key login-flow clients on the Nextcloud UID, not the loginName
+- **auth**: key every identity on the Nextcloud UID behind an external IdP
+- **auth**: adapt #1357 to httpx2 and shared OCS header
+- **auth**: resolve OIDC sub claim to the Nextcloud canonical UID
+
 ## v0.248.0 (2026-12-07)
 
 ### Feat

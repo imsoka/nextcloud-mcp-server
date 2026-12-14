@@ -29,6 +29,8 @@ NEXTCLOUD_PASSWORD=your_app_password \
   uvx nextcloud-mcp-server run --transport stdio
 ```
 
+`NEXTCLOUD_HOST` may include a subpath when Nextcloud is not served from the domain root, for example `https://example.com/nextcloud`.
+
 Or add it directly to your MCP client configuration (e.g. `claude_desktop_config.json` or `.claude/settings.json`):
 
 ```json
@@ -96,9 +98,10 @@ For Kubernetes, see [cbcoutinho/helm-charts](https://github.com/cbcoutinho/helm-
 | **Talk (spreed)** | 6 | List conversations, read/post messages, mark as read, list participants |
 | **Shopping List** | 12 | Lists and items — add a whole recipe's ingredients in one call, tick items off, clear checked |
 | **Pantry** | 12 | Household checklists by house and list name: add items without duplicates, add a Cookbook recipe's ingredients scaled to servings, check items off, item prices per store, and shopping mode (start a trip at your stores, check items with prices, close it with what you paid) |
-| **Whiteboard** | 2 | List boards and read what is on one: shapes, texts, arrows, tables, comments |
+| **Whiteboard** | 6 | Read a board as shapes, texts, arrows, tables and comments. Create boards and add, change or delete elements |
 | **Lucarne** | 14 | Catalogues, channel subscriptions filed into catalogues, playlists with videos (requires the Lucarne AppAPI app, 1.3.0 or later) |
 | **Activity** | 2 | Read the activity stream from a saved cursor to find what changed since the last session (incremental change discovery) |
+| **Photos** | 8 | List albums and their files, find the albums a file is in, create, rename and delete albums, add and remove files ([docs](docs/photos.md)) |
 | **Semantic Search** | 2+ | Vector search for Notes, Files, News items, Deck cards, and Mail messages (experimental, opt-in, requires infrastructure) |
 
 Want to see another Nextcloud app supported? [Open an issue](https://github.com/cbcoutinho/nextcloud-mcp-server/issues) or contribute a pull request!
@@ -159,6 +162,7 @@ Contributions are welcome!
 
 - Report bugs or request features: [GitHub Issues](https://github.com/cbcoutinho/nextcloud-mcp-server/issues)
 - Submit improvements: [Pull Requests](https://github.com/cbcoutinho/nextcloud-mcp-server/pulls)
+- How contributions work, including our AI-assisted contribution policy: [CONTRIBUTING.md](CONTRIBUTING.md)
 - Development guidelines: [CLAUDE.md](CLAUDE.md)
 
 ## Security

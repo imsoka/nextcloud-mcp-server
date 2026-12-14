@@ -19,7 +19,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - **Type all function signatures** - Parameters and return types
 - **Type checker**: `ty` is configured for static type checking
   ```bash
-  uv run ty check -- nextcloud_mcp_server packages/nextcloud-client/src
+  uv run ty check -- nextcloud_mcp_server packages/nextcloud-client/src plugins/example/src plugins/sar/src
   ```
 
 ### Code Quality
@@ -37,7 +37,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   ```bash
   uv run ruff check
   uv run ruff format
-  uv run ty check -- nextcloud_mcp_server packages/nextcloud-client/src
+  uv run ty check -- nextcloud_mcp_server packages/nextcloud-client/src plugins/example/src plugins/sar/src
   uv run pytest -m unit -q <tests related to the diff>  # skip if none — never unscoped; GitHub CI runs the full suite
   ```
 - **Ruff configuration** in pyproject.toml (extends select: ["I"] for import sorting)
@@ -668,7 +668,9 @@ card (Deck board 11) — never leave the gap silent.
 Known gaps (tracked on board 11):
 
 - Provider verification currently covers only the **public** endpoints
-  (`/api/v1/status`, `/api/v1/vector-sync/status`). The authenticated surface
+  (`/api/v1/status`, `/api/v1/vector-sync/status`) and the webhook ingress
+  (`POST /webhooks/nextcloud`, state `the webhook ingress is configured`; the
+  verifier sends `PACT_WEBHOOK_SECRET` as the bearer). The authenticated surface
   (`/search`, `/apps`, `/chunk-context`,
   `/vector-sync/purge`, per-user app-password/session routes) is **unverified**
   pending the ADR-029 phase-4 Bearer-token/provider-state hook.

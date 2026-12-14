@@ -19,11 +19,11 @@ services:
   # Note: Redis is an external service. You can find more information about the configuration here:
   # https://hub.docker.com/_/redis
   redis:
-    image: docker.io/library/redis:8.12.1-alpine@sha256:87c61606a75b9881ae72965b6c1e3a6d676294877cad108035812c34b06b7434
+    image: docker.io/library/redis:8.12.2-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
     restart: always
 
   app:
-    image: &nextcloud-image ${NEXTCLOUD_IMAGE:-docker.io/library/nextcloud:33.0.11@sha256:c62ca81aa5ba8db04e137f296031312cbfeb166a34311a94a730cedd7ee48906}
+    image: &nextcloud-image ${NEXTCLOUD_IMAGE:-docker.io/library/nextcloud:33.0.12@sha256:f4a0fdd931e4200a8c02b24e6840d7d3c90ea74e7072e9c9ee920b76be368484}
     restart: always
     ports:
       - 127.0.0.1:8080:80
@@ -33,6 +33,8 @@ services:
     volumes:
       - nextcloud:/var/www/html
       - ./app-hooks:/docker-entrypoint-hooks.d:ro
+      # Also serve Nextcloud at /nextcloud for the `subpath` tests (GH #2100).
+      - ./tests/fixtures/apache-subpath.conf:/etc/apache2/conf-enabled/nextcloud-subpath.conf:ro
       # oidc and astrolabe install from the app store. To develop against an
       # unreleased build, mount it in a local docker-compose.override.yml, e.g.
       # ./third_party/oidc:/opt/apps/oidc:ro (outside /var/www/html to avoid
@@ -94,7 +96,7 @@ services:
         done
 
   recipes:
-    image: docker.io/library/nginx:1.31.10-alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
+    image: docker.io/library/nginx:1.31.11-alpine@sha256:05bbdd396baa23e1a0d84ea5d8794b5fc2ff3f1039570159041fd859d7fec96e
     restart: always
     volumes:
       - ./tests/fixtures/test_recipe.html:/usr/share/nginx/html/test_recipe.html:ro
@@ -118,7 +120,7 @@ services:
   # runs on plain GitHub-hosted runners. CPU OCR is slow; give it a generous
   # DOCLING_TIMEOUT.
   docling:
-    image: ghcr.io/docling-project/docling-serve-cpu:v1.41.0@sha256:01150ae379e663bfd8667a499d056f0ec6464fc2952c5ca01f7af58216239453
+    image: ghcr.io/docling-project/docling-serve-cpu:v1.42.0@sha256:a933b32a8a7560547e0f31c06083009fcb99839f793c0b7c96e25cdad38e5b27
     restart: always
     ports:
       - 127.0.0.1:5001:5001
@@ -210,7 +212,7 @@ services:
   # tests exercise SAR export redaction (ADR-040) without a model. It detects
   # only the synthetic names hard-coded in tests/fixtures/ner_stub.py.
   ner-stub:
-    image: docker.io/library/python:3.14-alpine@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67
+    image: docker.io/library/python:3.14-alpine@sha256:fc403c2c50f4565c87acd31ec1c134cd3bbd7819a35f3018307515d7ed1f6c86
     restart: always
     command: ["python", "/stub/ner_stub.py"]
     volumes:
@@ -466,6 +468,9 @@ services:
       - ENABLE_DCR=true
       # CIMD (GH #1470): trust claude.ai's Client ID Metadata Document
       - CIMD_ALLOWED_HOSTS=claude.ai
+      # Lets the keycloak lane reach /api/v1/* with a Keycloak token, so the
+      # canonical-UID resolution (#1326) is tested end to end.
+      - ALLOWED_MGMT_CLIENT=nextcloud-mcp-server
 
       # OAuth scopes (optional - uses defaults if not specified)
       - NEXTCLOUD_OIDC_SCOPES=openid profile email offline_access notes.read notes.write calendar.read calendar.write contacts.read contacts.write cookbook.read cookbook.write deck.read deck.write tables.read tables.write files.read files.write sharing.read sharing.write todo.read todo.write
@@ -480,7 +485,11 @@ services:
   # Login Flow v2 mode (ADR-022)
   # Test with: docker compose --profile login-flow up --build -d
   mcp-login-flow:
-    build: .
+    # The SAR tests run against this service, so it installs the SAR plugin.
+    build:
+      context: .
+      args:
+        PLUGINS: sar
     restart: always
     # --oauth enables the OAuth/OIDC identity layer that Login Flow v2 builds on
     # (user identity via OAuth session, Nextcloud access via app passwords)
@@ -501,6 +510,8 @@ services:
       # Login Flow v2 (ADR-022) — the deployment mode is the single switch;
       # the browser-based app-password layer is derived automatically.
       - MCP_DEPLOYMENT_MODE=login_flow
+      # Proxy DCR is opt-in; the test_dcr_proxy_public_client lane registers this way.
+      - ENABLE_DCR=true
 
       # The MCP server's own OIDC client. With LOGIN_FLOW_OIDC_CLIENT_ID/_SECRET
       # set (CI generates them) it is a STATIC client, created by
@@ -576,7 +587,7 @@ services:
   # Bring up with:  docker compose --profile postgres up -d postgres-test
   # See ADR-026 for the pluggable-database-backend design.
   postgres-test:
-    image: docker.io/library/postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
+    image: docker.io/library/postgres:19-alpine@sha256:5ff02674c0b20dbb699e58729e56619dec69c9f3f691f303b629c0326f552c89
     restart: unless-stopped
     environment:
       POSTGRES_USER: mcp
@@ -625,7 +636,7 @@ services:
   # backends can't produce. Bootstrapped fresh on every `up` (no data volume),
   # so the custom LDIF is always applied.
   openldap:
-    image: docker.io/vegardit/openldap:2.6.10@sha256:4684d38e6ee1aae4a6b56031f9de7a641cef54046b910abe76b60e9f73605025
+    image: docker.io/vegardit/openldap:2.6.10@sha256:d69fcff3cd3347bf4c758bcd2775e41039b1ef733acb0dbdae435e486b025bc7
     environment:
       - LDAP_INIT_ORG_DN=dc=example,dc=org
       - LDAP_INIT_ORG_NAME=Example Org
@@ -661,6 +672,33 @@ services:
       retries: 30
     profiles:
       - ldap
+
+  # Search platform for Nextcloud Full Text Search (`fulltextsearch` profile).
+  # app-hooks/post-installation/15-setup-fulltextsearch.sh installs
+  # fulltextsearch + files_fulltextsearch + fulltextsearch_elasticsearch and
+  # points them here, for tests/integration/test_unified_search_fulltextsearch.py.
+  # fulltextsearch_elasticsearch bundles clients for both Elasticsearch 8 and 9,
+  # so either major works. No data volume: tests index what they create. Adapted from the compose lane in PR #2152.
+  elasticsearch:
+    image: docker.io/library/elasticsearch:9.5.7@sha256:6a49bc82dbe14b1619032578b0769e0ae56f0ddec5e4fe9e3eea1bf468e22500
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - xpack.ml.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+    ports:
+      - 127.0.0.1:9200:9200
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -fsS 'http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=5s' >/dev/null",
+        ]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+    profiles:
+      - fulltextsearch
 
 volumes:
   nextcloud:

@@ -120,6 +120,7 @@ NEXTCLOUD_PUBLIC_ISSUER_URL=https://your.nextcloud.instance.com
 | `NEXTCLOUD_PUBLIC_URL` | Optional (required for external IdPs) | Browser-reachable public URL of **Nextcloud** for Login Flow v2 login pages, elicitation links, and the `url` deep link that notes/files/deck tool responses carry (ADR-035) — when none of the three fallbacks resolves to something a browser can open, those responses simply omit the link. Only needed when the OAuth issuer is a *separate* IdP (e.g. Keycloak/Cognito): there `NEXTCLOUD_PUBLIC_ISSUER_URL` points at the IdP, so set this to Nextcloud's own URL or the Login Flow v2 login page is built on the IdP origin and 404s. Falls back to `NEXTCLOUD_PUBLIC_ISSUER_URL` then `NEXTCLOUD_HOST` when unset. |
 | `NEXTCLOUD_OIDC_CLIENT_ID` | ✅ Strongly recommended | OIDC client ID for the MCP server's relying-party registration with the IdP (Nextcloud's built-in OIDC by default; Keycloak / Cognito / etc. via `OIDC_DISCOVERY_URL`). If unset and the IdP advertises a `registration_endpoint`, the server falls back to RFC 7591 Dynamic Client Registration (DCR) — **but with Nextcloud's built-in `oidc` app this fallback breaks after ~1 hour** (see warning below). Create a static client and set this instead. |
 | `NEXTCLOUD_OIDC_CLIENT_SECRET` | ✅ Strongly recommended | OIDC client secret paired with `NEXTCLOUD_OIDC_CLIENT_ID`. |
+| `ENABLE_DCR` | Optional (default `false`) | Lets MCP clients register themselves through the server's `/oauth/register` (RFC 7591), which forwards to the IdP's registration endpoint. Off, only `ALLOWED_MCP_CLIENTS` entries and CIMD clients can sign in, and the AS metadata advertises no `registration_endpoint` unless a static client exists. Turn it on for clients such as Claude Code that register on first connect. Unrelated to the server's own relying-party DCR fallback above. |
 | `OIDC_DISCOVERY_URL` | Optional | Override the IdP discovery URL. Defaults to `${NEXTCLOUD_HOST}/.well-known/openid-configuration` (Nextcloud's built-in OIDC). Set to a Keycloak realm or AWS Cognito user-pool discovery URL to use an external IdP. |
 | `OIDC_DISCOVERY_MAX_ATTEMPTS` | Optional (default `10`) | Number of attempts for the OIDC discovery fetch performed at startup. Discovery is retried on transport errors (e.g. connect timeouts) and 5xx responses with capped exponential backoff + jitter, so a cold-start network race (e.g. Cilium egress programming) doesn't crashloop the server. `4xx` responses (real misconfiguration) fail immediately. Set to `1` to restore fail-fast-on-first-error behavior. |
 | `OIDC_DISCOVERY_BACKOFF_BASE` | Optional (default `1.0`) | Base delay in seconds for the first discovery retry; subsequent retries grow exponentially (`base * 2**n`) with full jitter. |
@@ -400,7 +401,11 @@ keep them to the types you want.
 
 Plain text, Markdown and CSV files are picked up by the polling scanner only,
 not on the change webhook: editors such as Text save them on every few
-keystrokes.
+keystrokes. Collectives pages are the exception: with Astrolabe's
+`collectives_sync` preset enabled, a page written in a collective's folder
+(in the Collectives app, over WebDAV or by desktop sync) arrives on the
+webhook as a `collective_page` task, and a burst of saves is coalesced (see
+`VECTOR_SYNC_WEBHOOK_COALESCE_SECONDS` below).
 
 Set `VECTOR_SYNC_INDEXABLE_MIME_TYPES` to a comma-separated list to narrow that,
 for example to PDF only:
@@ -750,6 +755,7 @@ VECTOR_SYNC_MAX_INDEX_FAILURES=5      # Failed index attempts before a document 
 VECTOR_SYNC_FAST_CONCURRENCY=         # Fast-tier worker concurrency (default: unset)
 VECTOR_SYNC_STRUCTURED_CONCURRENCY=   # Structured-tier worker concurrency (default: unset)
 VECTOR_SYNC_QUEUE_MAX_SIZE=10000      # Max queued documents (default: 10000)
+VECTOR_SYNC_WEBHOOK_COALESCE_SECONDS=5 # Quiet period before a webhook Collectives page is queued (default: 5, 0 = off)
 
 # Document chunking settings (for vector embeddings)
 DOCUMENT_CHUNK_SIZE=2048              # Characters per chunk (default: 2048)
@@ -757,6 +763,15 @@ DOCUMENT_CHUNK_OVERLAP=200            # Overlapping characters between chunks (d
 DOCUMENT_CHUNK_PAGE_PACK=false        # Merge consecutive sub-budget PDF pages into one chunk (default: false)
 CHUNKING_CONFIG_VERSION=1             # Chunker config generation; bump on any chunker behaviour change (default: 1)
 ```
+
+`VECTOR_SYNC_WEBHOOK_COALESCE_SECONDS` applies to `collective_page` tasks that
+arrive on the change webhook (Astrolabe's `collectives_sync` preset). The
+webhook is answered `queued` at once; the server then waits until no event for
+that page has arrived for this many seconds and queues one task with the
+latest modification time, keeping a collective id from any event in the
+burst. It works the same with `INGEST_QUEUE=memory` and `postgres`. Held tasks
+are kept in memory, so a restart inside the window loses them and the scanner
+indexes the page on its next pass. `0` queues every write as it arrives.
 
 > **Note:** The `VECTOR_SYNC_*` tuning parameters keep their names as they're implementation details. Only the user-facing feature flag was renamed to `ENABLE_SEMANTIC_SEARCH`.
 
@@ -1231,11 +1246,18 @@ tier. When upgrading from a deployment that used the split tiers:
   / `ingest-ocr-upstream` queues during a rolling upgrade are processed by the new
   `ocr` worker and routed back to the single `ocr` tier — nothing is stranded.
 
-### Document viewer: "Find personal data"
+### Redaction viewer (SAR plugin)
 
-The `open_document` viewer's **Find personal data** button (`detect_personal_data`)
-runs the SAR export's detector (ADR-040) over the PDF's text layer. It appears only
-when `EMBEDDING_GATEWAY_URL` is set.
+Redaction is the SAR plugin's MCP App view, `ui://sar/redaction-viewer.html`
+(ADR-044 §7). It is served only when the plugin is available, i.e. with
+`SAR_ENABLED=true`. A host that reads launch tools offers it as **Redact** on
+PDFs, beside the core document viewer's **Open**, which only reads. The view
+stages redactions (the model's `redact_text` proposals, boxes the user draws or
+selected text), previews them, and saves a redacted **copy**; the original is
+never changed.
+
+Its **Find personal data** button (`sar_detect_personal_data`) runs the SAR
+export's detector (ADR-040) over the PDF's text layer.
 
 - **Page text goes to the gateway.** Names and addresses come from the gateway's
   `/v1/ner`, so every page's text is sent to it. Point `EMBEDDING_GATEWAY_URL` only
@@ -1644,9 +1666,9 @@ equivalent.** Operators who need a runtime toggle should open an issue.
 | `SEARCH_RERANK_POOL_SIZE` | ⚠️ Optional | `200` | Candidates handed to the reranker. Reranking can only reorder what retrieval supplied, so this depth — not the caller's `limit` — bounds how much it can improve; reranking only the rows a normal search returns captures little of the available gain. Treat as a ceiling rather than a starting point: under `granularity="document"` the grouped prefetch is bounded, and requesting more groups than it can fill makes Qdrant reorder the head of the result set before the reranker sees it. Never drops below the request's own over-fetch. Must be `>= 1`. |
 | `SEARCH_RERANK_TIMEOUT_SECONDS` | ⚠️ Optional | `30.0` | Per-request rerank timeout. Generous headroom rather than a target — on expiry the search returns retrieval ordering with `reranked: false` rather than failing. Must be `> 0`. |
 | `SEARCH_RERANK_MAX_CONCURRENCY` | ⚠️ Optional | `1` | Concurrent rerank calls in flight, process-wide. Bounds how many rerank requests this process keeps in flight against the reranker, so a burst of searches cannot queue unbounded work on a service that may also serve this server's embedding traffic and other callers. A client-side courtesy rather than a throughput control — raise it if yours has headroom, which a CPU cross-encoder almost certainly does not. Must be `>= 1`. |
-| `SAR_ENABLED` | ⚠️ Optional | `false` | Serve subject access request cases and redacted export (ADR-040): the `sar_case_*` tools, `/api/v1/sar/*`, the `sar.read`/`sar.write` scopes, and `sar_available: true` on `GET /api/v1/status`, which is what makes Astrolabe show its SAR page. Opt-in per deployment. Requires semantic search (`ENABLE_SEMANTIC_SEARCH`) and `EMBEDDING_GATEWAY_URL`; the server refuses to start with it set and either missing. |
+| `SAR_ENABLED` | ⚠️ Optional | `false` | Serve subject access request cases and redacted export (ADR-040): the `sar_case_*` tools, `/api/v1/sar/*`, the `sar.read`/`sar.write` scopes, and `sar_available: true` on `GET /api/v1/status`, which is what makes Astrolabe show its SAR page. Opt-in per deployment. **Needs the SAR plugin installed**: the published image includes it, and an image you build needs `PLUGINS="sar"` (see installation.md). Without the plugin, for example with a `pip` install, the setting does nothing. Requires semantic search (`ENABLE_SEMANTIC_SEARCH`) and `EMBEDDING_GATEWAY_URL`; the server refuses to start with it set and either missing. |
 | `EXACT_MATCH_INDEX_ENABLED` | ⚠️ Optional | `true` | Build a TEXT payload index (word tokenizer, lowercased, phrase matching) on chunk text (`excerpt`) for `algorithm: "exact"` on `POST /api/v1/search`: every document containing the query as a phrase, unranked, with a true `total_found`. This is how a SAR case finds every document that mentions the subject. Created in the background at startup (not awaited); costs disk and RAM roughly in proportion to the indexed text. With it off, exact searches still work by scanning, more slowly, except on Qdrant in strict mode, which refuses a filter on an unindexed field. Phrase matching needs **Qdrant 1.15 or later** (the bundled compose stack runs 1.20); on an older server the index is not created and exact searches fail. |
-| `NER_MODEL` | ⚠️ Optional | `local/urchade/gliner_multi_pii-v1` | Name-detection model for SAR export redaction (ADR-040), addressed the gateway way (`<provider>/<model>`). Names are detected by the embedding gateway's `POST /v1/ner`, so SAR export needs `EMBEDDING_GATEWAY_URL`. |
+| `NER_MODEL` | ⚠️ Optional | `local/urchade/gliner_multi_pii-v1` | Name-detection model for SAR export redaction and the redaction viewer's "Find personal data" (ADR-040), addressed the gateway way (`<provider>/<model>`). Names are detected by the embedding gateway's `POST /v1/ner`, so SAR export needs `EMBEDDING_GATEWAY_URL`. |
 | `NER_TIMEOUT_SECONDS` | ⚠️ Optional | `120` | Per-request NER budget. Export runs in the background, so this only has to cover one batch on the slowest backend. A document whose detection fails is reported as failed in the archive, never exported unredacted. |
 | `NER_BATCH_SIZE` | ⚠️ Optional | `8` | Texts (up to 2,000 characters each) per `/v1/ner` request. Keep it small on a CPU backend, which must finish a batch inside the gateway's own upstream timeout; raise it (e.g. `32`) on a GPU. Must be `>= 1`. |
 | `NER_THRESHOLD` | ⚠️ Optional | `0.5` | Minimum model confidence, in `(0, 1]`, for a span to count as a person name. Lower it to raise recall; the cost is over-redaction, which is the safe direction for a disclosure. |
@@ -1967,8 +1989,8 @@ tag names to file paths and applies the following:
 | `nc_webdav_list_trash`, `nc_webdav_restore_from_trash` | Filtered / refused by original location | Filtered; restore answers like an unknown id |
 | `nc_share_*` | Not covered | Create and public link refused; list filtered; get, update and delete answer like an unknown share |
 | `nc_activity_list` | An activity naming any excluded file (in `objects`, `object_name` or its rich subject) is left out whole; `excluded_count` says how many | Same, for any file outside the allowlist |
-| `open_document`, `read_document_chunks`, `read_document_bytes`, `read_document_text`, `preview_changes` (document viewer) | Raise an access-denied error naming only the file id; no content, indexed passages or path are returned | Raise "not found or not accessible" |
-| `detect_personal_data`, `apply_changes` (document viewer) | Return an access-denied error result; `apply_changes` shows no save prompt and writes nothing | Same, as "not found or not accessible" |
+| `open_document`, `read_document_chunks`, `read_document_bytes`, `read_document_text` (document viewer), and `sar_open_redaction`, `sar_read_document_*`, `sar_preview_changes` (redaction viewer) | Raise an access-denied error naming only the file id; no content, indexed passages or path are returned | Raise "not found or not accessible" |
+| `sar_detect_personal_data`, `sar_apply_changes` (redaction viewer) | Return an access-denied error result; `sar_apply_changes` shows no save prompt and writes nothing | Same, as "not found or not accessible" |
 | Semantic search | Excluded files are not indexed and are dropped (and evicted) at read time | Not indexed; withheld at read time without eviction |
 
 The document viewer tools take a file id rather than a path. A file reachable
@@ -1978,12 +2000,50 @@ of those paths is excluded.
 Tagging a **folder** hides the folder itself **and** every descendant
 recursively, via path-prefix match.
 
-> **Collectives page tags are ignored.** `EXCLUDED_TAGS` and `ALLOWED_TAGS`
-> (like the indexing tags `VECTOR_SYNC_TAG` / `VECTOR_SYNC_KEYWORD_TAG`) match
-> Nextcloud **system tags only**. The page tags of the Collectives app (added in
-> Collectives 3.1.0, managed with the `collectives_*_tag` tools) are stored
-> separately by that app and never become system tags on the page's `.md`
-> file, so a Collectives tag named like an excluded tag does not hide the page.
+#### Collectives pages
+
+`EXCLUDED_TAGS` also covers Collectives pages. A page's tags come from two
+sources, and a tag name from either one counts the same way:
+
+- the Nextcloud **system tags** on the page's `.md` file or a folder above it
+  (a parent page's folder, the collective's folder), set by anyone who can
+  tag the file;
+- the page's **Collectives tags** (Collectives 3.1.0+, managed with the
+  `collectives_*_tag` tools), set in the collective by a member with edit
+  rights and applying to the page for every member. The tag IDs on the page
+  are resolved to names through the collective's tag list; IDs of deleted
+  tags are ignored.
+
+Names are compared exactly, as system tag names are. A page carrying an
+excluded name from either source is refused by `collectives_get_page`
+("Access denied ...
+excluded tag"), left out of `collectives_search_pages`, refused by
+`collectives_move_page` (as the source or the target parent),
+`collectives_trash_page`, `collectives_restore_page` (checked on the path and
+tags the trash listing reports), `collectives_set_page_emoji`,
+`collectives_assign_tag`, `collectives_remove_tag` (so a client cannot un-hide
+a page by removing the Collectives tag that hides it) and
+`collectives_delete_collective` (when any of the collective's pages is
+denied), and kept out of semantic search: the scanner
+does not index it, and an already indexed page is removed from the index for
+every reader. `collectives_get_pages` and `collectives_get_trashed_pages`
+return page metadata only and are unchanged.
+
+While `EXCLUDED_TAGS` or `ALLOWED_TAGS` is set, the Collectives tools fail
+closed: a page whose file path Nextcloud does not report, a tag lookup that
+fails, a collective whose tag list cannot be fetched, or a collective whose
+pages cannot be listed (for `collectives_delete_collective`) refuses the call.
+Each collective's tag list is fetched at most once per call or scan, and only
+for pages that carry Collectives tags; with neither setting set, no tag or tag
+list request is made. Semantic search then
+withholds every Collectives page result, without removing anything from the
+index, and the scanner indexes no pages that pass.
+
+> **Both kinds of tag count.** A member of a collective reaches the same page
+> both as a file and through the collective, so the policy treats a system
+> tag on the page's file and a Collectives tag on the page alike. The indexing
+> tags `VECTOR_SYNC_TAG` / `VECTOR_SYNC_KEYWORD_TAG` are different: they match
+> system tags only.
 
 ### Security considerations
 
@@ -2016,8 +2076,9 @@ Caching may be added in a future release.
 
 `EXCLUDED_TAGS` covers the WebDAV file tools, download and the
 `nc://Files` resource, image and whiteboard tools, activity, the document
-viewer and semantic search. `ALLOWED_TAGS` covers the same surface plus
-the sharing tools. Neither covers Notes (including a shared note read
+viewer, Collectives pages (see *Collectives pages* above), Photos albums and
+semantic search.
+`ALLOWED_TAGS` covers the same surface plus the sharing tools. Neither covers Notes (including a shared note read
 through WebDAV), Deck, Mail or Collectives attachments, Talk, Calendar,
 Contacts or other ID-based app tools: they do not go through file paths.
 
@@ -2056,6 +2117,14 @@ set, the file tools only list, read and return entries that carry an allowed
 tag themselves or through an ancestor folder. Empty (the default) turns the
 mode off: behaviour and request counts are then unchanged. At startup the
 server logs one line naming the allowed tags.
+
+`ALLOWED_TAGS` covers Collectives pages the same way (see *Collectives pages*
+above): a page is usable only when its `.md` file or a folder above it carries
+an allowed system tag, or the page carries a Collectives tag with an allowed
+name. Exclusion still wins: an excluded name from either source denies the
+page. A page outside the allowlist gets the same "File not found" as a missing
+page, and after a failed allowlist lookup every page is refused, whatever its
+Collectives tags.
 
 - **Fail closed.** If any allowed-tag lookup fails (network error, non-2xx
   answer, unparseable response, a tag without an id), every path is denied
@@ -2106,6 +2175,36 @@ server logs one line naming the allowed tags.
 - **Not covered:** see *Scope* above.
 
 ---
+
+## Plugins
+
+A plugin is an optional feature installed as a Python package next to the
+server (ADR-044). The server loads every installed plugin at startup and, for
+each one whose own settings turn it on, adds its MCP tools, its MCP App views,
+its HTTP routes and its OAuth scopes. `/api/v1/status` reports
+`<name>_available` for each installed plugin.
+
+**Everything a plugin adds is named after it**: view URIs `ui://<name>/…`, tool
+names `<name>_…` and scopes `<name>.…` (`sar.read`, `sar_case_list`). The
+server refuses to start, naming the plugin, when:
+
+- a plugin registers a view, tool or scope outside its namespace, or adds a
+  tool to a view it doesn't own;
+- a plugin's name prefixes a core tool (a plugin named `nc` against
+  `nc_notes_get_note`), or another plugin's name (`ex` and `ex_tra`).
+
+A startup failure after installing or upgrading a plugin therefore points at the
+plugin, not at your configuration. `MCP_DISABLED_TOOLS` applies to plugin tools
+like any other.
+
+### Entry points for hosts (`nextcloud-mcp/launch`)
+
+An MCP App view's launch tool can carry `_meta["nextcloud-mcp/launch"]`, which
+tells a host such as Astrolabe where to offer it: `navigation` (a page of its
+own), `file_action` (on a file) or `record_action` (on a note, Deck card, mail
+message, …). Core's `open_document` (`file_action`) and `open_record`
+(`record_action`) publish it. Hosts that don't read the key keep working. See
+ADR-043 §4 for the key's fields.
 
 ## Loading Environment Variables
 
@@ -2336,6 +2435,7 @@ Use Docker secrets for sensitive values in production (`TOKEN_ENCRYPTION_KEY`, `
 - [Configuration Migration Guide v2](configuration-migration-v2.md) - **New in v0.58.0:** Migrate from old variable names
 - [Authentication](authentication.md) - Authentication modes comparison
 - [Login Flow v2](login-flow-v2.md) - Recommended multi-user setup
+- [Unified Search](unified-search.md) - `nc_search` over Nextcloud's own search providers (no vector sync needed)
 - [Running the Server](running.md) - Starting the server with different configurations
 - [Troubleshooting](troubleshooting.md) - Common configuration issues
 - [ADR-021](ADR-021-configuration-consolidation.md) - Configuration consolidation architecture decision
@@ -2343,42 +2443,56 @@ Use Docker secrets for sensitive values in production (`TOKEN_ENCRYPTION_KEY`, `
 
 ## Transport security
 
-The MCP SDK's DNS-rebinding protection validates the `Host` and `Origin` headers.
-It is **off by default**, which is what this server hardcoded before these
-settings existed: MCP SDK 1.23+ auto-enables localhost-only host checking, and
-that breaks Kubernetes/Docker service DNS names (see
+### Origin check (always on)
+
+`/mcp` refuses with 403 any request whose `Origin` header is not on the
+allowlist, as the MCP Streamable HTTP transport requires. The allowlist is
+`MCP_ALLOWED_ORIGINS` plus `CORS_ALLOW_ORIGINS`, and **both are empty by
+default**, so no web page can call `/mcp` from a browser. Clients that send no
+`Origin` (Claude Code, Python and CLI clients, Astrolabe's server-side calls)
+are unaffected. This closes cross-site and DNS-rebinding requests, which matter
+most in single-user BasicAuth mode, where `/mcp` has no client authentication.
+
+To use a browser-based client such as MCP Inspector, list its origin:
+
+```bash
+CORS_ALLOW_ORIGINS=http://localhost:6274
+```
+
+A `:*` suffix allows any port (`http://localhost:*`). `*` allows every origin,
+logs a warning, and is never combined with CORS credentials. It cannot be
+combined with `MCP_DNS_REBINDING_PROTECTION` (startup fails), because the SDK
+has no origin wildcard.
+
+### Host check (opt-in)
+
+The MCP SDK's DNS-rebinding protection also validates the `Host` header.
+It is **off by default**: MCP SDK 1.23+ auto-enables localhost-only host
+checking, and that breaks Kubernetes/Docker service DNS names (see
 `docs/MCP-1.23-DNS-REBINDING-FIX.md`).
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `MCP_DNS_REBINDING_PROTECTION` | `false` | Enable `Host`/`Origin` validation |
+| `MCP_DNS_REBINDING_PROTECTION` | `false` | Enable `Host` validation |
 | `MCP_ALLOWED_HOSTS` | *(empty)* | Comma-separated `Host` allowlist. **Required** when the protection is on |
-| `MCP_ALLOWED_ORIGINS` | *(empty)* | Comma-separated `Origin` allowlist. Optional |
-| `CORS_ALLOW_ORIGINS` | `*` | Comma-separated CORS origin allowlist |
+| `MCP_ALLOWED_ORIGINS` | *(empty)* | Comma-separated `Origin` allowlist for `/mcp`, always enforced |
+| `CORS_ALLOW_ORIGINS` | *(empty)* | Comma-separated CORS origin allowlist; also allowed by the `Origin` check |
 
 ```bash
 MCP_DNS_REBINDING_PROTECTION=true
 MCP_ALLOWED_HOSTS=mcp.example.com,mcp.svc.cluster.local,localhost:*
 ```
 
-A `:*` suffix allows any port (`localhost:*`).
-
 **Enabling the protection without `MCP_ALLOWED_HOSTS` fails at startup**, on
 purpose. The SDK rejects any `Host` not in the allowlist, and the default list is
 empty — so the flag alone would produce a server that rejects every request,
-which presents as a total outage rather than a misconfiguration. `MCP_ALLOWED_ORIGINS`
-has no such requirement: `Origin` is absent on same-origin requests and the SDK
-allows that case.
+which presents as a total outage rather than a misconfiguration.
 
-Setting either allowlist while the protection is off logs a warning, since the
-values have no effect.
+Setting `MCP_ALLOWED_HOSTS` while the protection is off logs a warning, since
+the value has no effect.
 
 ### CORS
 
-`CORS_ALLOW_ORIGINS` defaults to `*`, unchanged from before. Note that `*`
-combined with credentials is not the inert wildcard it appears to be: Starlette
-echoes the request's `Origin` back rather than `*` (a bare `*` is invalid with
-credentials per the CORS spec), so **any** origin may send credentialed requests.
-That is fine on a private network or for local MCP Inspector use; set an explicit
-list if the server is reachable from a browser. A warning is logged at startup
-while the wildcard is in effect.
+`CORS_ALLOW_ORIGINS` is empty by default: no origin gets CORS headers. Listed
+origins get credentialed CORS. Only `mcp-session-id`, `mcp-protocol-version`
+and `www-authenticate` are exposed to the page.
