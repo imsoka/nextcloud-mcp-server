@@ -95,7 +95,20 @@ class Calendar(BaseModel):
     ctag: Optional[str] = Field(None, description="Calendar tag for synchronization")
     read_only: bool = Field(
         default=False,
-        description="Whether the calendar is read-only (e.g. an external subscription)",
+        description=(
+            "Whether you cannot add events or todos to this calendar: an "
+            "external subscription, or a calendar shared with you without "
+            "edit permission"
+        ),
+    )
+    supported_components: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Component types the calendar accepts: VEVENT (events), VTODO "
+            "(tasks/todos). Create todos only in a calendar listing VTODO and "
+            "events only in one listing VEVENT. Empty means the server did not "
+            "say."
+        ),
     )
     source: Optional[str] = Field(
         None,

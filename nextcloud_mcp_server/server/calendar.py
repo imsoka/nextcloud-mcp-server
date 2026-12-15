@@ -164,7 +164,9 @@ def configure_calendar_tools(mcp: MCPServer):
         """Create a comprehensive calendar event with full feature support.
 
         Args:
-            calendar_name: Name of the calendar to create the event in
+            calendar_name: Name of the calendar to create the event in. It must
+                list VEVENT in nc_calendar_list_calendars' supported_components
+                (task lists created by the Tasks app take todos only).
             title: Event title
             start_datetime: ISO format. Three modes:
                 - ``"2025-01-15T14:00:00Z"`` or ``"2025-01-15T14:00:00+00:00"``
@@ -1277,7 +1279,9 @@ def configure_calendar_tools(mcp: MCPServer):
         """Create a new todo/task in a calendar.
 
         Args:
-            calendar_name: Name of the calendar to create the todo in
+            calendar_name: Name of the calendar to create the todo in. It must
+                list VTODO in nc_calendar_list_calendars' supported_components
+                (Nextcloud's default Personal calendar takes events only).
             summary: Todo title/summary
             ctx: MCP context
             description: Detailed description of the todo

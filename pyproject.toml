@@ -1,6 +1,6 @@
 [project]
 name = "nextcloud-mcp-server"
-version = "0.266.1"
+version = "0.268.2"
 description = "Model Context Protocol (MCP) server for Nextcloud integration - enables AI assistants to interact with Nextcloud data"
 authors = [
     {name = "Chris Coutinho", email = "chris@coutinho.io"}
@@ -12,7 +12,7 @@ keywords = ["nextcloud", "mcp", "model-context-protocol", "llm", "ai", "claude",
 dependencies = [
     # The Nextcloud API clients (packages/nextcloud-client, a workspace member).
     # Released in lockstep: commitizen bumps this pin with the version.
-    "nextcloud-client==0.266.1",
+    "nextcloud-client==0.268.2",
     "mcp[cli] (>=2.3,<2.4)",
     "httpx2>=2.5.0",
     # Imported directly at runtime. Each was previously reachable only because
@@ -241,7 +241,7 @@ nextcloud-mcp-server = "nextcloud_mcp_server.cli:cli"
 semantic = [
     "nextcloud-mcp-server[documents]", # ingest parses every indexed document
     "qdrant-client>=1.18.0",
-    "fastembed>=0.9.0,<0.10", # BM25 sparse vectors; capped: providers/bm25.py reads Bm25.stopwords
+    "fastembed>=0.10,<0.11", # BM25 sparse vectors; capped: providers/bm25.py reads Bm25.stopwords
     "py-rust-stemmers>=0.1.0", # providers/bm25.py per-script stemmer (BM25_LANGUAGES)
     "numpy>=1.26", # vector/pca.py, vector/visualization.py
     "openai>=2.8.1",
