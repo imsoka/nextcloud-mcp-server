@@ -74,6 +74,21 @@ class CalendarNotFoundError(LookupError):
         )
 
 
+class CalendarWriteRefusedError(PermissionError):
+    """Nextcloud answered 403 to creating an event or todo in a calendar.
+
+    caldav reports that as ``AuthorizationError at '<url>', reason Forbidden``,
+    which names neither the cause nor a way out, so an MCP client gives up.
+    The two usual causes are a calendar that does not accept the component
+    (Nextcloud's default *Personal* calendar takes events only, while task
+    lists take todos only) and a calendar shared without edit permission.
+    """
+
+    def __init__(self, calendar_name: str, message: str) -> None:
+        self.calendar_name = calendar_name
+        super().__init__(message)
+
+
 def _as_list(value: Any) -> list[Any]:
     """Normalise an iCalendar multi-value property to a list.
 
@@ -143,6 +158,93 @@ def _calendar_is_transparent(response_elem: Any, ns: dict[str, str]) -> bool:
     """
     elem = response_elem.find(".//c:schedule-calendar-transp", ns)
     return elem is not None and elem.find("./c:transparent", ns) is not None
+
+
+# Privileges that let the user add objects to a calendar (RFC 3744 3.1). Sabre
+# reports aggregates together with what they contain, so an owner's
+# ``{DAV:}all`` also shows up as ``{DAV:}write`` and ``{DAV:}bind``.
+_WRITE_PRIVILEGES = frozenset({"all", "write", "write-content", "bind"})
+
+
+def _calendar_supported_components(response_elem: Any, ns: dict[str, str]) -> list[str]:
+    """Component types a calendar accepts (``VEVENT``, ``VTODO``, ...).
+
+    Empty when the server does not report ``supported-calendar-component-set``,
+    which callers must read as "unknown", not as "accepts nothing".
+    """
+    return [
+        name.upper()
+        for comp in response_elem.findall(
+            ".//c:supported-calendar-component-set/c:comp", ns
+        )
+        if (name := comp.get("name"))
+    ]
+
+
+def _calendar_is_writable(response_elem: Any, ns: dict[str, str]) -> bool:
+    """Whether ``current-user-privilege-set`` lets the user add objects.
+
+    Fails open: without the property (a server that does not report it) the
+    calendar is assumed writable, so nothing is hidden on a guess.
+    """
+    privilege_set = response_elem.find(".//d:current-user-privilege-set", ns)
+    if privilege_set is None:
+        return True
+    granted = {
+        etree.QName(child).localname
+        for privilege in privilege_set.findall("./d:privilege", ns)
+        for child in privilege
+        if isinstance(child.tag, str)
+    }
+    return bool(granted & _WRITE_PRIVILEGES)
+
+
+_COMPONENT_NOUNS = {"VEVENT": "events", "VTODO": "tasks (todos)"}
+
+
+def _write_refusal_message(
+    calendar_name: str, component: str, calendars: list[dict[str, Any]] | None
+) -> str:
+    """Explain a 403 on creating *component* in *calendar_name*.
+
+    *calendars* is the user's listing, or ``None`` when it could not be read;
+    the message then names both usual causes instead of guessing one.
+    """
+    noun = _COMPONENT_NOUNS.get(component, component)
+    lead = (
+        f"Nextcloud refused to create {noun} in calendar '{calendar_name}' (HTTP 403)"
+    )
+    if calendars is None:
+        return (
+            f"{lead}. Either the calendar does not accept {noun}, or it is "
+            "shared with you without edit permission. Use "
+            "nc_calendar_list_calendars to pick another calendar."
+        )
+
+    suitable = [
+        cal["name"]
+        for cal in calendars
+        if not cal.get("read_only")
+        and component in (cal.get("supported_components") or [component])
+        and cal["name"] != calendar_name
+    ]
+    alternatives = (
+        f" Calendars you can create {noun} in: {', '.join(suitable)}."
+        if suitable
+        else f" None of your calendars accepts {noun}; create one that does."
+    )
+
+    target = next((cal for cal in calendars if cal["name"] == calendar_name), None)
+    if target is not None:
+        supported = target.get("supported_components") or []
+        if supported and component not in supported:
+            return f"{lead}: it only accepts {', '.join(supported)}.{alternatives}"
+        if target.get("read_only"):
+            return f"{lead}: it is read-only for you.{alternatives}"
+    return (
+        f"{lead}. The calendar may not accept {noun}, or you may lack edit "
+        f"permission on it.{alternatives}"
+    )
 
 
 def _rrule_to_string(rrule: Any) -> str:
@@ -918,6 +1020,8 @@ class CalendarClient:
         <ical:calendar-color/>
         <cs:source/>
         <c:schedule-calendar-transp/>
+        <c:supported-calendar-component-set/>
+        <d:current-user-privilege-set/>
     </d:prop>
 </d:propfind>"""
 
@@ -1012,6 +1116,8 @@ class CalendarClient:
                     source = source_elem.text.strip()
 
             transparent = _calendar_is_transparent(response_elem, ns)
+            supported_components = _calendar_supported_components(response_elem, ns)
+            writable = _calendar_is_writable(response_elem, ns)
 
             result.append(
                 {
@@ -1020,9 +1126,10 @@ class CalendarClient:
                     "description": description,
                     "color": color,
                     "href": calendar_url,
-                    "read_only": is_subscribed,
+                    "read_only": is_subscribed or not writable,
                     "source": source,
                     "transparent": transparent,
+                    "supported_components": supported_components,
                 }
             )
 
@@ -1295,6 +1402,37 @@ class CalendarClient:
 
         return objects
 
+    async def _write_refused(
+        self,
+        calendar_name: str,
+        component: str,
+        exc: caldav_error.AuthorizationError,
+    ) -> CalendarWriteRefusedError | None:
+        """Explain a refused create of *component*, or ``None`` to re-raise as is.
+
+        A 401 is an expired or wrong credential, not a calendar problem, so it
+        gets ``None``. A 403 becomes :class:`CalendarWriteRefusedError`,
+        explained from the calendar listing, which costs one PROPFIND on the
+        failure path only.
+        """
+        status = exc.status
+        if status is None and exc.reason.strip().lower() == "forbidden":
+            status = 403
+        if status != 403:
+            return None
+        try:
+            calendars: list[dict[str, Any]] | None = await self.list_calendars()
+        except (caldav_error.DAVError, httpx2.HTTPError, etree.LxmlError) as e:
+            logger.warning(
+                "Could not list calendars to explain a 403 on '%s': %s",
+                calendar_name,
+                e,
+            )
+            calendars = None
+        message = _write_refusal_message(calendar_name, component, calendars)
+        logger.info(message)
+        return CalendarWriteRefusedError(calendar_name, message)
+
     async def create_event(
         self, calendar_name: str, event_data: dict[str, Any]
     ) -> dict[str, Any]:
@@ -1311,7 +1449,13 @@ class CalendarClient:
         )
 
         # caldav v3's _async_put raises PutError on HTTP failure
-        event = await calendar.save_event(ical=ical_content)  # type: ignore[misc]  # ty: ignore[invalid-await]  # dual-mode
+        try:
+            event = await calendar.save_event(ical=ical_content)  # type: ignore[misc]  # ty: ignore[invalid-await]  # dual-mode
+        except caldav_error.AuthorizationError as e:
+            refusal = await self._write_refused(calendar_name, "VEVENT", e)
+            if refusal is None:
+                raise
+            raise refusal from e
 
         logger.debug("Created event %s", event_uid)
 
@@ -1862,7 +2006,13 @@ class CalendarClient:
         ical_content = self._create_ical_todo(todo_data, todo_uid)
 
         # caldav v3's _async_put raises PutError on HTTP failure
-        todo = await calendar.save_todo(ical=ical_content)  # type: ignore[misc]  # ty: ignore[invalid-await]  # dual-mode
+        try:
+            todo = await calendar.save_todo(ical=ical_content)  # type: ignore[misc]  # ty: ignore[invalid-await]  # dual-mode
+        except caldav_error.AuthorizationError as e:
+            refusal = await self._write_refused(calendar_name, "VTODO", e)
+            if refusal is None:
+                raise
+            raise refusal from e
 
         logger.debug("Created todo %s", todo_uid)
 

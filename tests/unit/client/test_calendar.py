@@ -2047,3 +2047,193 @@ def test_unrelated_update_of_rrule_todo_without_dtstart_still_works():
 
     merged = client._merge_ical_todo_properties(stored, {"summary": "x"})
     assert "SUMMARY:x" in merged
+
+
+# --- What a calendar accepts, and who may write to it ---
+#
+# Nextcloud's default "Personal" calendar accepts events only and a Tasks-app
+# list accepts todos only, so a todo written to "personal" is refused with a
+# bare 403. A calendar shared without edit permission refuses every create
+# the same way. list_calendars reports both, and a refused create says which.
+
+_CALENDAR_ACCESS_MULTISTATUS = """<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+    <d:response>
+        <d:href>/remote.php/dav/calendars/alice/personal/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:displayname>Personal</d:displayname>
+                <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+                <c:supported-calendar-component-set>
+                    <c:comp name="VEVENT"/>
+                </c:supported-calendar-component-set>
+                <d:current-user-privilege-set>
+                    <d:privilege><d:all/></d:privilege>
+                    <d:privilege><d:read/></d:privilege>
+                    <d:privilege><d:write/></d:privilege>
+                    <d:privilege><d:bind/></d:privilege>
+                </d:current-user-privilege-set>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/calendars/alice/tasks/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:displayname>Tasks</d:displayname>
+                <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+                <c:supported-calendar-component-set>
+                    <c:comp name="VTODO"/>
+                </c:supported-calendar-component-set>
+                <d:current-user-privilege-set>
+                    <d:privilege><d:write-content/></d:privilege>
+                    <d:privilege><d:read/></d:privilege>
+                </d:current-user-privilege-set>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/calendars/alice/family_shared_by_bob/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:displayname>Family</d:displayname>
+                <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+                <c:supported-calendar-component-set>
+                    <c:comp name="VEVENT"/>
+                    <c:comp name="VTODO"/>
+                </c:supported-calendar-component-set>
+                <d:current-user-privilege-set>
+                    <d:privilege><d:read/></d:privilege>
+                    <d:privilege><c:read-free-busy/></d:privilege>
+                </d:current-user-privilege-set>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/calendars/alice/legacy/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:displayname>Legacy</d:displayname>
+                <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>"""
+
+
+async def test_list_calendars_reports_components_and_write_access(mocker):
+    client, _ = _calendar_client_with_propfind(mocker, _CALENDAR_ACCESS_MULTISTATUS)
+
+    by_name = {cal["name"]: cal for cal in await client.list_calendars()}
+
+    assert by_name["personal"]["supported_components"] == ["VEVENT"]
+    assert by_name["personal"]["read_only"] is False
+    assert by_name["tasks"]["supported_components"] == ["VTODO"]
+    assert by_name["tasks"]["read_only"] is False
+    # Shared without edit permission: readable, not writable.
+    assert by_name["family_shared_by_bob"]["read_only"] is True
+    # Neither property reported: unknown components, assumed writable.
+    assert by_name["legacy"]["supported_components"] == []
+    assert by_name["legacy"]["read_only"] is False
+
+
+async def test_list_calendars_requests_components_and_privileges(mocker):
+    client, instance = _calendar_client_with_propfind(
+        mocker, _CALENDAR_ACCESS_MULTISTATUS
+    )
+
+    await client.list_calendars()
+
+    body = instance.propfind.call_args.kwargs["body"]
+    assert "<c:supported-calendar-component-set/>" in body
+    assert "<d:current-user-privilege-set/>" in body
+
+
+async def test_list_calendars_access_fields_fit_the_model(mocker):
+    client, _ = _calendar_client_with_propfind(mocker, _CALENDAR_ACCESS_MULTISTATUS)
+
+    from nextcloud_mcp_server.models.calendar import Calendar
+
+    calendars = [Calendar(**cal) for cal in await client.list_calendars()]
+    assert next(c for c in calendars if c.name == "tasks").supported_components == [
+        "VTODO"
+    ]
+
+
+def _refusing_calendar_client(mocker, status: int | None, reason: str):
+    """A client whose todo/event PUT fails with caldav's AuthorizationError."""
+    from caldav.lib import error as caldav_error
+
+    client, _ = _calendar_client_with_propfind(mocker, _CALENDAR_ACCESS_MULTISTATUS)
+    refusal = caldav_error.AuthorizationError(
+        url="https://cloud.example.org/remote.php/dav/calendars/alice/x/1.ics",
+        reason=reason,
+        status=status,
+    )
+    calendar = mocker.Mock()
+    calendar.save_todo = mocker.AsyncMock(side_effect=refusal)
+    calendar.save_event = mocker.AsyncMock(side_effect=refusal)
+    mocker.patch.object(client, "_ensure_calendar_home", mocker.AsyncMock())
+    mocker.patch.object(client, "_get_calendar", return_value=calendar)
+    return client, refusal
+
+
+async def test_todo_in_an_events_only_calendar_names_the_task_lists(mocker):
+    from nextcloud_client.calendar import CalendarWriteRefusedError
+
+    client, refusal = _refusing_calendar_client(mocker, 403, "Forbidden")
+
+    with pytest.raises(CalendarWriteRefusedError) as raised:
+        await client.create_todo("personal", {"summary": "Buy milk"})
+
+    message = str(raised.value)
+    assert "only accepts VEVENT" in message
+    assert "tasks" in message
+    # The read-only shared calendar is not offered as a way out.
+    assert "family_shared_by_bob" not in message
+    assert raised.value.__cause__ is refusal
+
+
+async def test_event_in_a_read_only_shared_calendar_says_so(mocker):
+    from nextcloud_client.calendar import CalendarWriteRefusedError
+
+    client, _ = _refusing_calendar_client(mocker, None, "Forbidden")
+
+    with pytest.raises(CalendarWriteRefusedError) as raised:
+        await client.create_event("family_shared_by_bob", dict(TIMED_EVENT))
+
+    message = str(raised.value)
+    assert "read-only for you" in message
+    assert "personal" in message
+    assert "tasks" not in message.split("in:")[-1]
+
+
+async def test_a_401_on_create_is_not_reworded(mocker):
+    """An expired credential is not a calendar problem: it propagates as is."""
+    from caldav.lib import error as caldav_error
+
+    client, refusal = _refusing_calendar_client(mocker, 401, "Unauthorized")
+
+    with pytest.raises(caldav_error.AuthorizationError) as raised:
+        await client.create_todo("tasks", {"summary": "Buy milk"})
+
+    assert raised.value is refusal
+
+
+async def test_refusal_message_survives_an_unreadable_listing(mocker):
+    from caldav.lib import error as caldav_error
+    from nextcloud_client.calendar import CalendarWriteRefusedError
+
+    client, _ = _refusing_calendar_client(mocker, 403, "Forbidden")
+    mocker.patch.object(
+        client, "list_calendars", side_effect=caldav_error.DAVError(reason="boom")
+    )
+
+    with pytest.raises(CalendarWriteRefusedError) as raised:
+        await client.create_todo("personal", {"summary": "Buy milk"})
+
+    assert "does not accept tasks" in str(raised.value)

@@ -580,3 +580,49 @@ async def test_calendar_operations_error_handling(
         await nc_client.calendar.get_calendar_events(fake_calendar)
 
     logger.info("Error handling tests completed successfully")
+
+
+async def test_list_calendars_reports_components_and_write_access(
+    nc_client: NextcloudClient, temporary_calendar: str
+):
+    """A calendar the user created accepts events and todos and is writable."""
+    calendars = await nc_client.calendar.list_calendars()
+    created = next(cal for cal in calendars if cal["name"] == temporary_calendar)
+
+    assert set(created["supported_components"]) >= {"VEVENT", "VTODO"}
+    assert created["read_only"] is False
+
+
+async def test_todo_in_an_events_only_calendar_is_explained(
+    nc_client: NextcloudClient, temporary_calendar: str
+):
+    """Nextcloud answers 403 to a VTODO in a VEVENT-only calendar (its default
+    Personal calendar is one). The client turns that into an error naming the
+    cause and the calendars that do take todos."""
+    from nextcloud_client.calendar import CalendarWriteRefusedError
+
+    calendar = nc_client.calendar
+    events_only = f"events-only-{uuid.uuid4().hex[:8]}"
+    await calendar._ensure_calendar_home()
+    response = await calendar._dav_client.mkcalendar(
+        calendar._get_calendar_url(events_only),
+        """<?xml version="1.0" encoding="utf-8"?>
+<c:mkcalendar xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:d="DAV:">
+    <d:set><d:prop>
+        <c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set>
+    </d:prop></d:set>
+</c:mkcalendar>""",
+    )
+    assert response.status == 201
+    try:
+        listed = {cal["name"]: cal for cal in await calendar.list_calendars()}
+        assert listed[events_only]["supported_components"] == ["VEVENT"]
+
+        with pytest.raises(CalendarWriteRefusedError) as raised:
+            await calendar.create_todo(events_only, {"summary": "Refused todo"})
+
+        message = str(raised.value)
+        assert "only accepts VEVENT" in message
+        assert temporary_calendar in message
+    finally:
+        await calendar.delete_calendar(events_only)
