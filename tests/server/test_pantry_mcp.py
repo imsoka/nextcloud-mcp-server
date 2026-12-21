@@ -105,7 +105,9 @@ async def pantry_store(nc_client: NextcloudClient, pantry_list):
     """A store in the test house; aborts any trip the test leaves open."""
     house_id, _ = pantry_list
     store = await nc_client.pantry._ocs(
-        "POST", f"/houses/{house_id}/stores", json={"name": "Bonpreu"}
+        "POST",
+        f"/houses/{house_id}/stores",
+        json={"name": "Bonpreu", "icon": "cart", "color": "#4caf50"},
     )
     yield store
     # One open trip per user across every house: a failed test must not leave
@@ -215,3 +217,124 @@ async def test_mcp_pantry_shopping_cancel_checks_nothing_off(
     assert cancelled["status"] == "cancelled"
     pending = _payload(await nc_mcp_client.call_tool("nc_pantry_get_items", where))
     assert [i["name"] for i in pending["items"]] == ["milk"]
+
+
+async def test_mcp_pantry_stock_round_trip(nc_mcp_client: ClientSession, pantry_list):
+    """Low stock lands on the shopping list, and buying it restocks."""
+    house_id, list_name = pantry_list
+    house = {"house": str(house_id)}
+
+    async def call(tool: str, **arguments):
+        return _payload(await nc_mcp_client.call_tool(tool, {**house, **arguments}))
+
+    created = await call(
+        "nc_pantry_manage_list",
+        action="create",
+        kind="inventory",
+        name="Fridge",
+        restock_checklist=list_name,
+        item_defaults={"shelf_life_days": 5},
+    )
+    assert created["pantry_list"]["kind"] == "inventory"
+    inventories = await call("nc_pantry_list_inventories")
+    assert [i["name"] for i in inventories["inventories"]] == ["Fridge"]
+
+    added = await call(
+        "nc_pantry_add_stock_items",
+        inventory="fridge",
+        items=[
+            {"name": "eggs", "target": "12 eggs"},
+            {"name": "flour", "stock_mode": "level", "quantity": "1 kg"},
+        ],
+    )
+    eggs = added["added"][0]
+    assert (eggs["quantity"], eggs["stockStatus"]) == ("12 eggs", "ok")
+
+    used = await call(
+        "nc_pantry_adjust_stock",
+        changes=[{"item": "eggs", "change": -8}, {"item": "flour", "change": -1}],
+    )
+    assert used["items"][0]["quantity"] == "4 eggs"
+    assert len(used["not_changed"]) == 1  # flour is tracked by level
+
+    short = await call("nc_pantry_get_stock", needs_restock=True)
+    assert [i["name"] for i in short["items"]] == ["eggs"]
+    assert short["items"][0]["stockLink"]["listName"] == list_name
+
+    shopping = await call("nc_pantry_get_items", checklist=list_name)
+    assert [(i["name"], i["quantity"]) for i in shopping["items"]] == [
+        ("eggs", "8 eggs")
+    ]
+    await call(
+        "nc_pantry_check_items",
+        checklist=list_name,
+        item_ids=[shopping["items"][0]["id"]],
+    )
+    full = await call("nc_pantry_get_stock", inventory="fridge")
+    assert {i["name"]: i["quantity"] for i in full["items"]}["eggs"] == "12 eggs"
+
+    dated = await call(
+        "nc_pantry_update_stock_item",
+        inventory="fridge",
+        item_id=eggs["id"],
+        expires_on="2030-01-02",
+    )
+    assert dated["item"]["expires_on"] == "2030-01-02"
+
+    unlinked = await call(
+        "nc_pantry_link_stock_item",
+        inventory="fridge",
+        item_id=eggs["id"],
+        checklist_item=None,
+    )
+    assert unlinked["item"]["stockLink"] is None
+    linked = await call(
+        "nc_pantry_link_stock_item",
+        inventory="fridge",
+        item_id=eggs["id"],
+        checklist_item="eggs",
+    )
+    assert linked["item"]["stockLink"]["itemId"] == shopping["items"][0]["id"]
+
+
+async def test_mcp_pantry_list_settings_and_moving(
+    nc_mcp_client: ClientSession, pantry_list
+):
+    house_id, list_name = pantry_list
+    house = {"house": str(house_id)}
+
+    async def call(tool: str, **arguments):
+        return _payload(await nc_mcp_client.call_tool(tool, {**house, **arguments}))
+
+    renamed = await call(
+        "nc_pantry_manage_list",
+        action="update",
+        pantry_list=list_name,
+        name="Weekly shop",
+        item_defaults={"quantity": "1"},
+    )
+    assert renamed["pantry_list"]["name"] == "Weekly shop"
+    assert renamed["pantry_list"]["itemDefaults"]["quantity"]["value"] == "1"
+
+    added = await call(
+        "nc_pantry_add_items", checklist="weekly shop", items=[{"name": "milk"}]
+    )
+    milk_id = added["added"][0]["id"]
+    copy = await call(
+        "nc_pantry_manage_list",
+        action="duplicate",
+        pantry_list="weekly shop",
+        name="Other",
+    )
+    moved = await call("nc_pantry_move_items", item_ids=[milk_id], to="other")
+    assert (moved["list_id"], moved["moved_ids"]) == (
+        copy["pantry_list"]["id"],
+        [milk_id],
+    )
+
+    archived = await call(
+        "nc_pantry_manage_list", action="archive", pantry_list="other"
+    )
+    assert archived["pantry_list"]["archived"] is True
+    back = await call("nc_pantry_manage_list", action="unarchive", pantry_list="other")
+    assert back["pantry_list"]["archived"] is False

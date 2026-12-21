@@ -191,3 +191,129 @@ async def test_set_session_item_refuses_an_unknown_action(mocker):
     with pytest.raises(ValueError, match="Unknown shopping item action"):
         await client.set_session_item(1, 8, 42, "buy")
     make_request.assert_not_called()
+
+
+# --- Inventories, links and list settings ---
+
+INVENTORY = f"{API}/houses/1/inventories"
+
+
+@pytest.mark.parametrize(
+    ("call", "method", "path", "body"),
+    [
+        (lambda c: c.get_lists(1, kind="inventory"), "GET", INVENTORY, None),
+        (
+            lambda c: c.get_lists(1, archived=True),
+            "GET",
+            f"{API}/houses/1/lists/archive",
+            None,
+        ),
+        (lambda c: c.get_labels(1), "GET", f"{API}/houses/1/labels", None),
+        (
+            lambda c: c.get_items(1, 7, kind="inventory"),
+            "GET",
+            f"{INVENTORY}/7/items",
+            None,
+        ),
+        (lambda c: c.get_all_stock(1), "GET", f"{INVENTORY}/items", None),
+        (
+            lambda c: c.add_item(
+                1, 7, name="eggs", fields={"target": "12"}, kind="inventory"
+            ),
+            "POST",
+            f"{INVENTORY}/7/items",
+            {"name": "eggs", "target": "12"},
+        ),
+        (
+            lambda c: c.update_item(1, 7, 42, {"quantity": "3"}, kind="inventory"),
+            "PATCH",
+            f"{INVENTORY}/7/items/42",
+            {"quantity": "3"},
+        ),
+        (
+            lambda c: c.link_stock_item(1, 7, 42, 9),
+            "POST",
+            f"{INVENTORY}/7/items/42/link",
+            {"targetItemId": 9},
+        ),
+        (
+            lambda c: c.link_stock_item(1, 7, 42, None),
+            "DELETE",
+            f"{INVENTORY}/7/items/42/link",
+            None,
+        ),
+        (
+            lambda c: c.get_link_targets(1, 7, "milk"),
+            "GET",
+            f"{INVENTORY}/7/link-targets",
+            None,
+        ),
+        (
+            lambda c: c.move_items(1, [42], 3),
+            "POST",
+            f"{API}/houses/1/items/batch/move",
+            {"itemIds": [42], "targetListId": 3},
+        ),
+        (
+            lambda c: c.move_items(1, [42], 3, copy=True),
+            "POST",
+            f"{API}/houses/1/items/batch/copy",
+            {"itemIds": [42], "targetListId": 3},
+        ),
+        (
+            lambda c: c.set_item_image(1, 3, 42, 99),
+            "POST",
+            f"{API}/houses/1/lists/3/items/42/image/files",
+            {"fileId": 99, "mode": "import"},
+        ),
+        (
+            lambda c: c.set_item_image(1, 7, 42, None, kind="inventory"),
+            "DELETE",
+            f"{INVENTORY}/7/items/42/image",
+            None,
+        ),
+        (
+            lambda c: c.create_list(1, {"name": "Fridge"}, kind="inventory"),
+            "POST",
+            INVENTORY,
+            {"name": "Fridge"},
+        ),
+        (
+            lambda c: c.update_list(1, 3, {"name": "Food"}),
+            "PATCH",
+            f"{API}/houses/1/lists/3",
+            {"name": "Food"},
+        ),
+        (
+            lambda c: c.update_item_defaults(1, 3, {"category": {"mode": "none"}}),
+            "PATCH",
+            f"{API}/houses/1/lists/3/item-defaults",
+            {"category": {"mode": "none"}},
+        ),
+        (
+            lambda c: c.duplicate_list(1, 3, "Copy"),
+            "POST",
+            f"{API}/houses/1/lists/3/duplicate",
+            {"name": "Copy"},
+        ),
+        (
+            lambda c: c.archive_list(1, 7, kind="inventory"),
+            "POST",
+            f"{INVENTORY}/7/archive",
+            None,
+        ),
+        (
+            lambda c: c.archive_list(1, 3, archived=False),
+            "POST",
+            f"{API}/houses/1/lists/3/unarchive",
+            None,
+        ),
+    ],
+)
+async def test_list_and_stock_routes(mocker, call, method, path, body):
+    client, make_request = _client(mocker, ITEM)
+
+    await call(client)
+
+    assert make_request.call_args.args == (method, path)
+    assert make_request.call_args.kwargs.get("json") == body

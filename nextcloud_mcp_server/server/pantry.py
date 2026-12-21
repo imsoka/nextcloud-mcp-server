@@ -1,6 +1,7 @@
 """MCP tools for the Nextcloud Pantry app.
 
-Pantry nests everything under a house: lists, categories and items all live at
+Pantry nests everything under a house: checklists, inventories (what is in
+stock at home), categories and items all live at
 ``/houses/{houseId}/...``. The tools take the house and the checklist by name or
 ID, so a caller can say "add milk to Groceries" without listing IDs first. A
 name that matches several entries is refused with the candidates, so the model
@@ -10,8 +11,9 @@ asks rather than guesses.
 import logging
 import re
 import unicodedata
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
+from datetime import UTC, date, datetime, time
 from typing import Any, Literal
 
 from httpx2 import HTTPStatusError, RequestError
@@ -19,30 +21,50 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.shared.exceptions import MCPError
 from mcp.types import ToolAnnotations
 from nextcloud_client import NextcloudClient
+from nextcloud_client.pantry import ListKind
 
 from nextcloud_mcp_server.auth import require_scopes
 from nextcloud_mcp_server.capabilities import require_capability
 from nextcloud_mcp_server.context import get_client
 from nextcloud_mcp_server.models.pantry import (
     AddPantryItemsResponse,
+    AddPantryStockResponse,
+    AdjustPantryStockResponse,
     ListPantryCategoriesResponse,
     ListPantryHousesResponse,
+    ListPantryInventoriesResponse,
     ListPantryItemsResponse,
     ListPantryListsResponse,
+    ListPantryStoresAndLabelsResponse,
+    MovePantryItemsResponse,
     PantryCategory,
+    PantryChecklistItemInput,
+    PantryDefaultsInput,
     PantryEstimate,
     PantryHouse,
+    PantryInventory,
     PantryItem,
+    PantryItemImageResponse,
     PantryItemInput,
     PantryItemResponse,
     PantryItemsResponse,
+    PantryLabel,
     PantryList,
+    PantryListAction,
+    PantryListDetails,
+    PantryListKind,
+    PantryListResponse,
     PantryReviewStore,
     PantryShoppingFinishResponse,
     PantryShoppingItem,
     PantryShoppingMarkResponse,
     PantryShoppingResponse,
     PantryShoppingTrip,
+    PantryStockChange,
+    PantryStockInput,
+    PantryStockItem,
+    PantryStockItemResponse,
+    PantryStockResponse,
     PantryStore,
     PantryTripStore,
     RemovePantryItemsResponse,
@@ -51,6 +73,8 @@ from nextcloud_mcp_server.models.pantry import (
     ShoppingMarkAction,
     ShoppingMarkInput,
     ShoppingPaidInput,
+    StockLevel,
+    StockMode,
 )
 from nextcloud_mcp_server.observability.metrics import instrument_tool
 
@@ -70,9 +94,20 @@ def _pantry_errors(action: str) -> Generator[None]:
             detail = "not found, or you are not a member of that house"
         elif status == 403:
             detail = "you do not have permission for this in that house"
+        elif status == 400:
+            detail = _pantry_message(e) or "Pantry refused the request (400)"
         else:
             detail = f"server error ({status})"
         raise MCPError(code=-1, message=f"Failed {action}: {detail}")
+
+
+def _pantry_message(e: HTTPStatusError) -> str | None:
+    """Why Pantry refused a request, in its own words."""
+    try:
+        return e.response.json()["ocs"]["meta"]["message"] or None
+    except (ValueError, KeyError, TypeError):
+        logger.warning("Pantry error without a message in its body", exc_info=True)
+        return None
 
 
 def pick(kind: str, query: str, options: list[dict[str, Any]]) -> dict[str, Any]:
@@ -141,14 +176,98 @@ async def _house_and_list(
     return house_id, pick("checklist", checklist, lists)["id"]
 
 
-async def _category_id(
-    client: NextcloudClient, house_id: int, category: str, cache: list[dict]
-) -> int:
-    """Resolve a category name or ID, fetching the categories at most once."""
-    if not cache:
-        with _pantry_errors(f"listing categories of house {house_id}"):
-            cache.extend(await client.pantry.get_categories(house_id))
-    return pick("category", category, cache)["id"]
+async def _inventories(client: NextcloudClient, house_id: int) -> list[dict[str, Any]]:
+    with _pantry_errors(f"listing inventories of house {house_id}"):
+        return await client.pantry.get_lists(house_id, kind="inventory")
+
+
+async def _house_and_inventory(
+    client: NextcloudClient, house: str | None, inventory: str
+) -> tuple[int, int]:
+    house_id = await _house_id(client, house)
+    options = await _inventories(client, house_id)
+    return house_id, pick("inventory", inventory, options)["id"]
+
+
+async def _any_list(
+    client: NextcloudClient, house_id: int, query: str, archived: bool = False
+) -> tuple[int, ListKind]:
+    """The checklist or inventory ``query`` names. They share one ID space."""
+    options: list[dict[str, Any]] = []
+    kinds: tuple[ListKind, ...] = ("checklist", "inventory")
+    with _pantry_errors(f"listing the lists of house {house_id}"):
+        for kind in kinds:
+            lists = await client.pantry.get_lists(
+                house_id, kind=kind, archived=archived
+            )
+            options.extend({**x, "kind": kind} for x in lists)
+    found = pick("archived list" if archived else "list", query, options)
+    return found["id"], found["kind"]
+
+
+class _Names:
+    """Resolves what an item on one list refers to by name.
+
+    Categories, labels and stores are each fetched at most once. A category or
+    label can be limited to one list, and Pantry does not refuse another list's
+    on an item: it just never shows it, so only the usable ones are offered.
+    """
+
+    def __init__(self, client: NextcloudClient, house_id: int, list_id: int):
+        self._client = client
+        self._house_id = house_id
+        self._list_id = list_id
+        self._cache: dict[str, list[dict[str, Any]]] = {}
+
+    def _usable(self, options: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [o for o in options if o.get("listId") in (None, self._list_id)]
+
+    async def category(self, name: str) -> int:
+        if "category" not in self._cache:
+            with _pantry_errors(f"listing categories of house {self._house_id}"):
+                self._cache["category"] = self._usable(
+                    await self._client.pantry.get_categories(self._house_id)
+                )
+        return pick("category", name, self._cache["category"])["id"]
+
+    async def labels(self, names: list[str]) -> list[int]:
+        if names and "label" not in self._cache:
+            with _pantry_errors(f"listing labels of house {self._house_id}"):
+                self._cache["label"] = self._usable(
+                    await self._client.pantry.get_labels(self._house_id)
+                )
+        return [pick("label", n, self._cache["label"])["id"] for n in names]
+
+    async def stores(self, names: list[str]) -> list[int]:
+        if names and "store" not in self._cache:
+            self._cache["store"] = await _stores(self._client, self._house_id)
+        return [pick("store", n, self._cache["store"])["id"] for n in names]
+
+
+async def _refs(
+    names: _Names,
+    category: str | None,
+    stores: list[str] | None,
+    labels: list[str] | None,
+) -> dict[str, Any]:
+    """The Pantry fields for a category, stores and labels given by name.
+
+    ``None`` leaves a field out. An empty value clears it, for which Pantry
+    takes category 0.
+    """
+    fields: dict[str, Any] = {}
+    if category is not None:
+        fields["categoryId"] = await names.category(category) if category else 0
+    if stores is not None:
+        fields["storeIds"] = await names.stores(stores)
+    if labels is not None:
+        fields["labelIds"] = await names.labels(labels)
+    return fields
+
+
+def _given(**fields: Any) -> dict[str, Any]:
+    """``fields`` without the ones that were not given."""
+    return {k: v for k, v in fields.items() if v is not None}
 
 
 # A leading amount: "2", "1.5", "1,5", "1/2", "1 1/2", "1½" or "½".
@@ -209,7 +328,10 @@ def _servings(recipe_yield: object) -> int:
 
 
 async def _add_items(
-    client: NextcloudClient, house_id: int, list_id: int, items: list[PantryItemInput]
+    client: NextcloudClient,
+    house_id: int,
+    list_id: int,
+    items: Sequence[PantryItemInput],
 ) -> AddPantryItemsResponse:
     """Add ``items`` to a checklist, skipping or reopening ones already there."""
     with _pantry_errors(f"listing items of checklist {list_id}"):
@@ -217,7 +339,7 @@ async def _add_items(
     pending = {i["name"].strip().casefold(): i for i in current if not i["done"]}
     done = {i["name"].strip().casefold(): i for i in current if i["done"]}
 
-    categories: list[dict] = []
+    names = _Names(client, house_id, list_id)
     added: list[PantryItem] = []
     reopened: list[PantryItem] = []
     skipped: list[PantryItem] = []
@@ -226,21 +348,24 @@ async def _add_items(
         if key in pending:
             skipped.append(PantryItem(**pending[key]))
             continue
-        category_id = (
-            await _category_id(client, house_id, item.category, categories)
-            if item.category is not None
-            else None
-        )
+        fields = {
+            **_given(
+                quantity=item.quantity,
+                description=item.description,
+                barcode=item.barcode,
+            ),
+            **await _refs(names, item.category or None, item.stores, item.labels),
+        }
+        if isinstance(item, PantryChecklistItemInput):
+            fields |= _given(
+                rrule=item.rrule,
+                repeatFromCompletion=item.repeat_from_completion,
+                deleteOnDone=item.delete_on_done,
+            )
         progress = f"({len(added) + len(reopened)} of {len(items)} already done)"
         with _pantry_errors(f"adding '{item.name}' to checklist {list_id} {progress}"):
             if key in done:
                 item_id = done[key]["id"]
-                fields = {
-                    "quantity": item.quantity,
-                    "categoryId": category_id,
-                    "description": item.description,
-                }
-                fields = {k: v for k, v in fields.items() if v is not None}
                 if fields:
                     await client.pantry.update_item(house_id, list_id, item_id, fields)
                 data = await client.pantry.set_item_done(
@@ -252,9 +377,10 @@ async def _add_items(
                     house_id,
                     list_id,
                     name=item.name,
-                    quantity=item.quantity,
-                    category_id=category_id,
-                    description=item.description,
+                    quantity=fields.pop("quantity", None),
+                    category_id=fields.pop("categoryId", None),
+                    description=fields.pop("description", None),
+                    fields=fields,
                 )
                 added.append(PantryItem(**data))
         # The same name twice in one call is added once.
@@ -426,6 +552,7 @@ async def _item_prices(
     price: float,
     currency: str | None,
     store: str | None,
+    kind: ListKind = "checklist",
 ) -> list[dict[str, Any]]:
     """The item's price list with ``price`` set for ``store`` (or any store)."""
     if price < 0:
@@ -433,14 +560,163 @@ async def _item_prices(
     store_id = (
         pick("store", store, await _stores(client, house_id))["id"] if store else None
     )
-    with _pantry_errors(f"listing items of checklist {list_id}"):
-        items = await client.pantry.get_items(house_id, list_id)
+    with _pantry_errors(f"listing items of {kind} {list_id}"):
+        items = await client.pantry.get_items(house_id, list_id, kind=kind)
     item = next((i for i in items if i["id"] == item_id), None)
     if item is None:
-        raise MCPError(code=-1, message=f"Item {item_id} is not on checklist {list_id}")
+        raise MCPError(code=-1, message=f"Item {item_id} is not on {kind} {list_id}")
     return with_price(
         item.get("prices") or [], store_id, price, currency or DEFAULT_CURRENCY
     )
+
+
+# --- Inventories (stock) ---
+
+_FIRST_NUMBER = re.compile(r"\d+(?:\.\d+)?")
+
+
+def stock_text(text: str) -> str:
+    """``text`` with a decimal comma in its first number as a dot.
+
+    Pantry counts with the first number of a stock amount and reads only dots,
+    so it would take "1,5 L" for 1.
+    """
+    return re.sub(r"^(\D*\d+),(?=\d)", r"\1.", text, count=1)
+
+
+def change_amount(on_hand: str | None, target: str | None, change: float) -> str | None:
+    """``on_hand`` plus ``change``, never below 0, keeping the words around it.
+
+    "4 eggs" and -1 give "3 eggs". An empty amount counts as 0, worded like the
+    target. ``None`` when the amount has no number to change ("some").
+    """
+    text = stock_text((on_hand or "").strip())
+    if not text:
+        text = _FIRST_NUMBER.sub("0", stock_text((target or "").strip()), count=1)
+        if _FIRST_NUMBER.search(text) is None:
+            text = "0"
+    found = _FIRST_NUMBER.search(text)
+    if found is None:
+        return None
+    amount = max(float(found.group()) + change, 0)
+    # Six places, as Pantry rounds: 1.2 - 1.1 is 0.1, without float noise.
+    number = f"{amount:.6f}".rstrip("0").rstrip(".")
+    return text[: found.start()] + number + text[found.end() :]
+
+
+def _midnight(day: date) -> int:
+    """``day`` as Pantry stores dates. It rounds, so any timezone's will do."""
+    return int(datetime.combine(day, time(), UTC).timestamp())
+
+
+def _stock_fields(
+    quantity: str | None,
+    target: str | None,
+    reorder_point: str | None,
+    stock_mode: StockMode | None,
+    stock_level: StockLevel | None,
+    expires_on: date | Literal[""] | None,
+    shelf_life_days: int | None,
+) -> dict[str, Any]:
+    fields = _given(
+        quantity=quantity,
+        target=target,
+        reorderPoint=reorder_point,
+        stockMode=stock_mode,
+        stockLevel=stock_level,
+        shelfLifeDays=shelf_life_days,
+    )
+    for key in ("quantity", "target", "reorderPoint"):
+        if key in fields:
+            fields[key] = stock_text(fields[key])
+    if expires_on is not None:
+        fields["expiresAt"] = _midnight(expires_on) if expires_on else 0
+    return fields
+
+
+async def _stock(
+    client: NextcloudClient, house_id: int, list_id: int | None
+) -> list[dict[str, Any]]:
+    """The items of one inventory, or of every inventory of the house."""
+    if list_id is None:
+        with _pantry_errors(f"listing the stock of house {house_id}"):
+            return await client.pantry.get_all_stock(house_id)
+    with _pantry_errors(f"listing items of inventory {list_id}"):
+        return await client.pantry.get_items(house_id, list_id, kind="inventory")
+
+
+async def _link_target(
+    client: NextcloudClient, house_id: int, list_id: int, query: str
+) -> int:
+    """The checklist item ``query`` names, among those an inventory can link to."""
+    with _pantry_errors("looking up checklist items to link to"):
+        rows = await client.pantry.get_link_targets(house_id, list_id, query)
+        if not rows:
+            # Pantry's search minds accents and _matches does not.
+            rows = await client.pantry.get_link_targets(house_id, list_id)
+    options = [{**row, "id": row["itemId"]} for row in rows]
+    matches = _matches(query, options)
+    if len(matches) == 1:
+        return matches[0]["id"]
+    # The same product is often on several checklists, so say which is where.
+    shown = [{**m, "name": f"{m['name']} in {m['listName']}"} for m in matches]
+    raise MCPError(
+        code=-1,
+        message=_no_single_match("linkable checklist item", query, shown, options),
+    )
+
+
+# --- List settings ---
+
+
+async def _item_defaults(
+    names: _Names, defaults: PantryDefaultsInput, kind: ListKind
+) -> dict[str, dict[str, Any]]:
+    """``defaults`` as Pantry's ``{key: {"mode", "value"}}`` patch."""
+    refs = await _refs(names, defaults.category, defaults.stores, defaults.labels)
+    recurrence = None
+    if defaults.rrule is not None or defaults.delete_on_done is not None:
+        if defaults.rrule and defaults.delete_on_done:
+            raise MCPError(
+                code=-1, message="rrule and delete_on_done exclude each other"
+            )
+        once = "once" if defaults.delete_on_done else "none"
+        recurrence = {
+            "kind": "recurring" if defaults.rrule else once,
+            "rrule": defaults.rrule or None,
+            "repeatFromCompletion": False,
+        }
+    fixed = _given(
+        category=refs.get("categoryId"),
+        stores=refs.get("storeIds"),
+        labels=refs.get("labelIds"),
+        quantity=defaults.quantity,
+        recurrence=recurrence,
+        stock_mode=defaults.stock_mode,
+        target=defaults.target,
+        reorder_point=defaults.reorder_point,
+        shelf_life_days=defaults.shelf_life_days,
+    )
+    patch: dict[str, dict[str, Any]] = {
+        **{k: {"mode": "fixed", "value": v} for k, v in fixed.items()},
+        **{k: {"mode": "remember"} for k in defaults.remember},
+        **{k: {"mode": "none"} for k in defaults.clear},
+    }
+    foreign = (
+        {"stock_mode", "target", "reorder_point", "shelf_life_days"}
+        if kind == "checklist"
+        else {"recurrence"}
+    )
+    if wrong := sorted(foreign & patch.keys()):
+        raise MCPError(
+            code=-1, message=f"Defaults not available on a {kind}: {', '.join(wrong)}"
+        )
+    keys = {
+        "stock_mode": "stockMode",
+        "reorder_point": "reorderPoint",
+        "shelf_life_days": "shelfLifeDays",
+    }
+    return {keys.get(k, k): v for k, v in patch.items()}
 
 
 def configure_pantry_tools(mcp: MCPServer):
@@ -468,7 +744,9 @@ def configure_pantry_tools(mcp: MCPServer):
     async def nc_pantry_list_lists(
         ctx: Context, house: str | None = None
     ) -> ListPantryListsResponse:
-        """List the active checklists of a Pantry house.
+        """List the active checklists (shopping lists) of a Pantry house.
+
+        What is in stock at home is in ``nc_pantry_list_inventories``.
 
         Args:
             house: House name or ID. Omit it when the user belongs to a single
@@ -545,7 +823,7 @@ def configure_pantry_tools(mcp: MCPServer):
     @instrument_tool
     async def nc_pantry_add_items(
         checklist: str,
-        items: list[PantryItemInput],
+        items: list[PantryChecklistItemInput],
         ctx: Context,
         house: str | None = None,
     ) -> AddPantryItemsResponse:
@@ -557,8 +835,8 @@ def configure_pantry_tools(mcp: MCPServer):
         Names are compared case-insensitively with what is already on the list:
 
         - already pending: left as it is and returned under ``skipped``.
-        - on the list but checked off: unchecked (and given the new quantity,
-          category or description, if any) and returned under ``reopened``.
+        - on the list but checked off: unchecked (and given the new fields, if
+          any) and returned under ``reopened``.
         - otherwise: created and returned under ``added``.
 
         Pantry has no bulk endpoint, so items are sent one at a time. A failure
@@ -597,12 +875,22 @@ def configure_pantry_tools(mcp: MCPServer):
         price: float | None = None,
         currency: str | None = None,
         store: str | None = None,
+        stores: list[str] | None = None,
+        labels: list[str] | None = None,
+        barcode: str | None = None,
+        rrule: str | None = None,
+        repeat_from_completion: bool | None = None,
+        delete_on_done: bool | None = None,
+        sort_order: int | None = None,
+        quantity_from_stock: bool = False,
     ) -> PantryItemResponse:
-        """Change an item's name, quantity, category, description or price.
+        """Change any field of a checklist item.
 
-        Only the arguments given are changed. Pass an empty string to clear the
-        quantity, the category or the description. Use
-        ``nc_pantry_check_items`` to check an item off.
+        Only the arguments given are changed. Pass an empty string (or an empty
+        list, for stores and labels) to clear a field. Use
+        ``nc_pantry_check_items`` to check an item off,
+        ``nc_pantry_move_items`` to move it to another list and
+        ``nc_pantry_set_item_image`` for its image.
 
         A price is per unit and belongs to one store, or to any store when
         ``store`` is omitted. Setting it keeps the item's prices at other
@@ -618,25 +906,35 @@ def configure_pantry_tools(mcp: MCPServer):
             price: Unit price.
             currency: Currency code of ``price``. Defaults to EUR.
             store: Store name or ID the price is for. Omit for any store.
+            stores: Names or IDs of the stores it is bought at. Replaces them.
+            labels: Label names or IDs. Replaces them.
+            barcode: Barcode (EAN/UPC).
+            rrule: RFC 5545 RRULE it reopens by, e.g. 'FREQ=WEEKLY'.
+            repeat_from_completion: Count ``rrule`` from when it is checked off
+                rather than from when it was created.
+            delete_on_done: Delete it when it is checked off (a one-off).
+            sort_order: Position in the list's custom order, lowest first.
+            quantity_from_stock: For an item linked to stock whose quantity was
+                set by hand: let stock set the quantity again.
         """
         if price is None and (currency is not None or store is not None):
             raise MCPError(code=-1, message="currency and store only go with price")
         client = await get_client(ctx)
         house_id, list_id = await _house_and_list(client, house, checklist)
         fields: dict[str, Any] = {
-            k: v
-            for k, v in {
-                "name": name,
-                "quantity": quantity,
-                "description": description,
-            }.items()
-            if v is not None
+            **_given(
+                name=name,
+                quantity=quantity,
+                description=description,
+                barcode=barcode,
+                rrule=rrule,
+                repeatFromCompletion=repeat_from_completion,
+                deleteOnDone=delete_on_done,
+                sortOrder=sort_order,
+                quantityPinned=False if quantity_from_stock else None,
+            ),
+            **await _refs(_Names(client, house_id, list_id), category, stores, labels),
         }
-        if category is not None:
-            # Pantry clears the category on 0.
-            fields["categoryId"] = (
-                await _category_id(client, house_id, category, []) if category else 0
-            )
         if price is not None:
             fields["prices"] = await _item_prices(
                 client, house_id, list_id, item_id, price, currency, store
@@ -665,6 +963,10 @@ def configure_pantry_tools(mcp: MCPServer):
 
         Items already in the requested state are returned unchanged. IDs that
         are not on the checklist come back in ``skipped_ids``.
+
+        Checking off an item linked to stock (its ``restocks``) adds the
+        quantity bought to that inventory, and unchecking takes it back out, so
+        do not also adjust the stock.
 
         Args:
             checklist: Checklist name or ID the items are on.
@@ -714,13 +1016,13 @@ def configure_pantry_tools(mcp: MCPServer):
     async def nc_pantry_remove_items(
         item_ids: list[int], ctx: Context, house: str | None = None
     ) -> RemovePantryItemsResponse:
-        """Remove items from Pantry by moving them to the house trash.
+        """Remove checklist or inventory items by moving them to the house trash.
 
         They can be restored from the trash in Pantry until the house's
         retention period empties it.
 
         Args:
-            item_ids: Item IDs, from nc_pantry_get_items.
+            item_ids: Item IDs, from nc_pantry_get_items or nc_pantry_get_stock.
             house: House name or ID. Omit it when the user belongs to a single
                 house.
         """
@@ -1069,7 +1371,8 @@ def configure_pantry_tools(mcp: MCPServer):
           total by currency, how many items had no price and how many are
           still unchecked. Changes nothing.
         - ``close``: record what was actually paid (``paid``, optional), then
-          finish the trip: everything checked on it is checked off its list.
+          finish the trip: everything checked on it is checked off its list,
+          and items linked to stock restock their inventory.
           Returns the final review.
         - ``cancel``: end the trip without checking anything off. Use it only
           when the user asks to cancel or discard the trip.
@@ -1140,4 +1443,652 @@ def configure_pantry_tools(mcp: MCPServer):
             paid=session.get("billedTotal"),
             paid_currency=session.get("billedCurrency"),
             **review,
+        )
+
+    # --- Inventories (stock). Pantry's `features` lists nothing for them, so
+    # these gate on the version whose API they were written against.
+
+    @mcp.tool(
+        title="List Pantry Inventories",
+        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
+    )
+    @require_scopes("pantry.read")
+    @require_capability("pantry", min_version="0.39.0")
+    @instrument_tool
+    async def nc_pantry_list_inventories(
+        ctx: Context, house: str | None = None
+    ) -> ListPantryInventoriesResponse:
+        """List the inventories of a Pantry house: where stock is kept at home.
+
+        For example the fridge, the freezer or the cupboard, each with how many
+        of its items need restocking.
+
+        Args:
+            house: House name or ID. Omit it when the user belongs to a single
+                house.
+        """
+        client = await get_client(ctx)
+        house_id = await _house_id(client, house)
+        inventories = [
+            PantryInventory(**x) for x in await _inventories(client, house_id)
+        ]
+        return ListPantryInventoriesResponse(
+            house_id=house_id, inventories=inventories, total_count=len(inventories)
+        )
+
+    @mcp.tool(
+        title="Get Pantry Stock",
+        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
+    )
+    @require_scopes("pantry.read")
+    @require_capability("pantry", min_version="0.39.0")
+    @instrument_tool
+    async def nc_pantry_get_stock(
+        ctx: Context,
+        inventory: str | None = None,
+        house: str | None = None,
+        needs_restock: bool = False,
+    ) -> PantryStockResponse:
+        """Get what is in stock at home, in one inventory or in all of them.
+
+        A counted item has a ``quantity`` on hand and a ``target``. A level item
+        is just full, low or out, and its ``quantity`` is what to buy.
+
+        Args:
+            inventory: Inventory name or ID, e.g. 'Fridge'. Omit for all.
+            house: House name or ID. Omit it when the user belongs to a single
+                house.
+            needs_restock: Only items that are low, out, expiring or expired.
+        """
+        client = await get_client(ctx)
+        if inventory is None:
+            house_id, list_id = await _house_id(client, house), None
+        else:
+            house_id, list_id = await _house_and_inventory(client, house, inventory)
+        items = [PantryStockItem(**i) for i in await _stock(client, house_id, list_id)]
+        if needs_restock:
+            items = [
+                i
+                for i in items
+                if i.stockStatus in ("low", "out")
+                or i.expiryStatus in ("expiring", "expired")
+            ]
+        return PantryStockResponse(
+            house_id=house_id, items=items, total_count=len(items)
+        )
+
+    @mcp.tool(
+        title="Add Pantry Stock Items",
+        annotations=ToolAnnotations(idempotent_hint=False, open_world_hint=True),
+    )
+    @require_scopes("pantry.write")
+    @require_capability("pantry", min_version="0.39.0")
+    @instrument_tool
+    async def nc_pantry_add_stock_items(
+        inventory: str,
+        items: list[PantryStockInput],
+        ctx: Context,
+        house: str | None = None,
+    ) -> AddPantryStockResponse:
+        """Start tracking one or more items in a Pantry inventory.
+
+        E.g. ``[{"name": "eggs", "quantity": "4 eggs", "target": "12 eggs"},
+        {"name": "flour", "stock_mode": "level", "quantity": "1 kg"}]``.
+
+        An item whose name is already in the inventory is left untouched and
+        returned under ``skipped``: use ``nc_pantry_adjust_stock`` to add to it.
+        Without a number in both quantity and target, Pantry cannot tell when a
+        counted item runs low.
+
+        Items are sent one at a time. A failure partway leaves the earlier ones
+        in place and the error says how many.
+
+        Args:
+            inventory: Inventory name or ID, e.g. 'Fridge'.
+            items: Items to add. Only ``name`` is required.
+            house: House name or ID. Omit it when the user belongs to a single
+                house.
+        """
+        if not items:
+            raise MCPError(code=-1, message="No items given to add")
+
+        client = await get_client(ctx)
+        house_id, list_id = await _house_and_inventory(client, house, inventory)
+        present = {
+            i["name"].strip().casefold(): i
+            for i in await _stock(client, house_id, list_id)
+        }
+        names = _Names(client, house_id, list_id)
+        added: list[PantryStockItem] = []
+        skipped: list[PantryStockItem] = []
+        for item in items:
+            key = item.name.strip().casefold()
+            if key in present:
+                skipped.append(PantryStockItem(**present[key]))
+                continue
+            fields = {
+                **_given(description=item.description, barcode=item.barcode),
+                **await _refs(names, item.category or None, item.stores, item.labels),
+                **_stock_fields(
+                    item.quantity,
+                    item.target,
+                    item.reorder_point,
+                    item.stock_mode,
+                    item.stock_level,
+                    item.expires_on,
+                    item.shelf_life_days,
+                ),
+            }
+            with _pantry_errors(
+                f"adding '{item.name}' to inventory {list_id} "
+                f"({len(added)} of {len(items)} already done)"
+            ):
+                data = await client.pantry.add_item(
+                    house_id, list_id, name=item.name, fields=fields, kind="inventory"
+                )
+            added.append(PantryStockItem(**data))
+            present[key] = data
+        return AddPantryStockResponse(
+            house_id=house_id, list_id=list_id, added=added, skipped=skipped
+        )
+
+    @mcp.tool(
+        title="Adjust Pantry Stock",
+        annotations=ToolAnnotations(idempotent_hint=False, open_world_hint=True),
+    )
+    @require_scopes("pantry.write")
+    @require_capability("pantry", min_version="0.39.0")
+    @instrument_tool
+    async def nc_pantry_adjust_stock(
+        changes: list[PantryStockChange], ctx: Context, house: str | None = None
+    ) -> AdjustPantryStockResponse:
+        """Use up or add stock of counted items, several in one call.
+
+        E.g. ``[{"item": "eggs", "change": -2}, {"item": "milk", "change": 1}]``.
+        The change is in the item's own unit and stock never goes below 0. When
+        an item runs low, Pantry adds it to the shopping list it is linked to.
+
+        A change that cannot be made (no such item, the item is in several
+        inventories, or it is tracked by level) comes back in ``not_changed``
+        with the reason, and the others are still made. Use
+        ``nc_pantry_update_stock_item`` to set an exact amount or a level.
+
+        Args:
+            changes: What to change, by item name or ID.
+            house: House name or ID. Omit it when the user belongs to a single
+                house.
+        """
+        if not changes:
+            raise MCPError(code=-1, message="No changes given")
+
+        client = await get_client(ctx)
+        house_id = await _house_id(client, house)
+        inventories = await _inventories(client, house_id)
+        places = {x["id"]: x["name"] for x in inventories}
+        # Resolve every inventory before writing, so a wrong name changes nothing.
+        wanted_in = [
+            pick("inventory", c.inventory, inventories)["id"] if c.inventory else None
+            for c in changes
+        ]
+        stock = {i["id"]: i for i in await _stock(client, house_id, None)}
+
+        changed: dict[int, dict[str, Any]] = {}
+        not_changed: list[str] = []
+        for change, list_id in zip(changes, wanted_in, strict=True):
+            options = [
+                i for i in stock.values() if list_id is None or i["listId"] == list_id
+            ]
+            matches = _matches(change.item, options)
+            if len(matches) != 1:
+                shown = [
+                    {**i, "name": f"{i['name']} in {places.get(i['listId'], '?')}"}
+                    for i in matches
+                ]
+                not_changed.append(
+                    _no_single_match("stock item", change.item, shown, options)
+                )
+                continue
+            item = matches[0]
+            if item["stockMode"] == "level":
+                not_changed.append(
+                    f"'{item['name']}' (id {item['id']}) is tracked by level "
+                    "(full, low or out), not by amount"
+                )
+                continue
+            quantity = change_amount(
+                item.get("quantity"), item.get("target"), change.change
+            )
+            if quantity is None:
+                not_changed.append(
+                    f"'{item['name']}' (id {item['id']}) has no number in its "
+                    f"quantity: '{item['quantity']}'"
+                )
+                continue
+            with _pantry_errors(
+                f"changing the stock of '{item['name']}' "
+                f"({len(changed)} items already changed)"
+            ):
+                data = await client.pantry.update_item(
+                    house_id,
+                    item["listId"],
+                    item["id"],
+                    {"quantity": quantity},
+                    kind="inventory",
+                )
+            # Kept, so a second change to the same item adds to this one.
+            stock[item["id"]] = changed[item["id"]] = data
+        return AdjustPantryStockResponse(
+            house_id=house_id,
+            items=[PantryStockItem(**i) for i in changed.values()],
+            not_changed=not_changed,
+        )
+
+    @mcp.tool(
+        title="Update Pantry Stock Item",
+        # As nc_pantry_update_item: no etag, so the same fields twice leave the
+        # same end state.
+        annotations=ToolAnnotations(idempotent_hint=True, open_world_hint=True),
+    )
+    @require_scopes("pantry.write")
+    @require_capability("pantry", min_version="0.39.0")
+    @instrument_tool
+    async def nc_pantry_update_stock_item(
+        inventory: str,
+        item_id: int,
+        ctx: Context,
+        house: str | None = None,
+        name: str | None = None,
+        quantity: str | None = None,
+        stock_mode: StockMode | None = None,
+        stock_level: StockLevel | None = None,
+        target: str | None = None,
+        reorder_point: str | None = None,
+        expires_on: date | Literal[""] | None = None,
+        shelf_life_days: int | None = None,
+        category: str | None = None,
+        description: str | None = None,
+        stores: list[str] | None = None,
+        labels: list[str] | None = None,
+        barcode: str | None = None,
+        price: float | None = None,
+        currency: str | None = None,
+        store: str | None = None,
+        sort_order: int | None = None,
+    ) -> PantryStockItemResponse:
+        """Change any field of an inventory item: amount, level, target, expiry...
+
+        Only the arguments given are changed. Pass an empty string (an empty
+        list for stores and labels, 0 for the shelf life) to clear a field. The
+        name, description, category, barcode, stores and labels are shared with
+        the checklist item it is linked to, so changing them changes both.
+
+        To use some up or add some, prefer ``nc_pantry_adjust_stock``. To move
+        it to another inventory use ``nc_pantry_move_items``, and for its image
+        ``nc_pantry_set_item_image``.
+
+        Args:
+            inventory: Inventory name or ID the item is in.
+            item_id: Item ID, from nc_pantry_get_stock.
+            house: House name or ID. Omit it when the user belongs to a single
+                house.
+            quantity: Counted item: exact amount on hand, e.g. '4 eggs'. Level
+                item: amount to buy when it runs low.
+            stock_mode: 'count', or 'level' for full/low/out. Switching
+                converts the item's values.
+            stock_level: Level item: 'full', 'low' or 'out'.
+            target: Counted item: how much to have when full.
+            reorder_point: Counted item: low at or below this.
+            expires_on: Last day it is good (YYYY-MM-DD).
+            shelf_life_days: Days it keeps. Every restock renews the date.
+            category: Category name or ID.
+            stores: Names or IDs of the stores it is bought at. Replaces them.
+            labels: Label names or IDs. Replaces them.
+            barcode: Barcode (EAN/UPC).
+            price: Unit price, at ``store`` or at any store when omitted.
+            currency: Currency code of ``price``. Defaults to EUR.
+            store: Store name or ID the price is for.
+            sort_order: Position in the custom order, lowest first.
+        """
+        if price is None and (currency is not None or store is not None):
+            raise MCPError(code=-1, message="currency and store only go with price")
+        client = await get_client(ctx)
+        house_id, list_id = await _house_and_inventory(client, house, inventory)
+        fields = {
+            **_given(
+                name=name,
+                description=description,
+                barcode=barcode,
+                sortOrder=sort_order,
+            ),
+            **await _refs(_Names(client, house_id, list_id), category, stores, labels),
+            **_stock_fields(
+                quantity,
+                target,
+                reorder_point,
+                stock_mode,
+                stock_level,
+                expires_on,
+                shelf_life_days,
+            ),
+        }
+        if price is not None:
+            fields["prices"] = await _item_prices(
+                client,
+                house_id,
+                list_id,
+                item_id,
+                price,
+                currency,
+                store,
+                kind="inventory",
+            )
+        if not fields:
+            raise MCPError(code=-1, message="No fields given to update")
+
+        with _pantry_errors(f"updating item {item_id} in inventory {list_id}"):
+            data = await client.pantry.update_item(
+                house_id, list_id, item_id, fields, kind="inventory"
+            )
+        return PantryStockItemResponse(item=PantryStockItem(**data))
+
+    @mcp.tool(
+        title="Link Pantry Stock Item",
+        annotations=ToolAnnotations(idempotent_hint=True, open_world_hint=True),
+    )
+    @require_scopes("pantry.write")
+    @require_capability("pantry", min_version="0.39.0")
+    @instrument_tool
+    async def nc_pantry_link_stock_item(
+        inventory: str,
+        item_id: int,
+        checklist_item: str | None,
+        ctx: Context,
+        house: str | None = None,
+    ) -> PantryStockItemResponse:
+        """Link an inventory item to the checklist item that restocks it.
+
+        Once linked, running low puts the checklist item on the shopping list
+        with the missing amount, and checking it off there restocks the
+        inventory. Both sides also share name, description, category, barcode,
+        stores and labels from then on. A new link replaces the previous one.
+
+        An inventory with a restock checklist (``nc_pantry_manage_list``) links
+        its items by name on its own.
+
+        Args:
+            inventory: Inventory name or ID the item is in.
+            item_id: Inventory item ID, from nc_pantry_get_stock.
+            checklist_item: Checklist item name or ID, from any checklist of
+                the house. Null unlinks, and stops low stock from being added
+                to a shopping list.
+            house: House name or ID. Omit it when the user belongs to a single
+                house.
+        """
+        client = await get_client(ctx)
+        house_id, list_id = await _house_and_inventory(client, house, inventory)
+        target_id = None
+        if checklist_item is not None:
+            if checklist_item.strip().isdigit():
+                target_id = int(checklist_item)
+            else:
+                target_id = await _link_target(
+                    client, house_id, list_id, checklist_item
+                )
+        with _pantry_errors(f"linking item {item_id} of inventory {list_id}"):
+            data = await client.pantry.link_stock_item(
+                house_id, list_id, item_id, target_id
+            )
+        return PantryStockItemResponse(item=PantryStockItem(**data))
+
+    # --- Any list ---
+
+    @mcp.tool(
+        title="List Pantry Stores and Labels",
+        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
+    )
+    @require_scopes("pantry.read")
+    @instrument_tool
+    async def nc_pantry_list_stores_and_labels(
+        ctx: Context, house: str | None = None
+    ) -> ListPantryStoresAndLabelsResponse:
+        """List the stores and item labels of a Pantry house.
+
+        Args:
+            house: House name or ID. Omit it when the user belongs to a single
+                house.
+        """
+        client = await get_client(ctx)
+        house_id = await _house_id(client, house)
+        stores = await _stores(client, house_id)
+        with _pantry_errors(f"listing labels of house {house_id}"):
+            labels = await client.pantry.get_labels(house_id)
+        return ListPantryStoresAndLabelsResponse(
+            house_id=house_id,
+            stores=[PantryStore(**s) for s in stores],
+            labels=[PantryLabel(**x) for x in labels],
+        )
+
+    @mcp.tool(
+        title="Move or Copy Pantry Items",
+        annotations=ToolAnnotations(idempotent_hint=False, open_world_hint=True),
+    )
+    @require_scopes("pantry.write")
+    @require_capability("pantry", min_version="0.39.0")
+    @instrument_tool
+    async def nc_pantry_move_items(
+        item_ids: list[int],
+        to: str,
+        ctx: Context,
+        house: str | None = None,
+        copy: bool = False,
+    ) -> MovePantryItemsResponse:
+        """Move or copy items to another checklist or inventory.
+
+        Between a checklist and an inventory, items keep only the fields the
+        destination has. To have the same product on both, link them with
+        ``nc_pantry_link_stock_item`` instead.
+
+        Args:
+            item_ids: Item IDs, from nc_pantry_get_items or nc_pantry_get_stock.
+            to: Name or ID of the destination checklist or inventory.
+            house: House name or ID. Omit it when the user belongs to a single
+                house.
+            copy: Copy them, leaving the originals where they are.
+        """
+        if not item_ids:
+            raise MCPError(code=-1, message="No items given")
+
+        client = await get_client(ctx)
+        house_id = await _house_id(client, house)
+        list_id, _ = await _any_list(client, house_id, to)
+        with _pantry_errors(f"moving items to list {list_id}"):
+            data = await client.pantry.move_items(
+                house_id, item_ids, list_id, copy=copy
+            )
+        skipped = data["skipped"]
+        return MovePantryItemsResponse(
+            house_id=house_id,
+            list_id=list_id,
+            moved_ids=[i for i in item_ids if i not in skipped],
+            skipped_ids=skipped,
+        )
+
+    @mcp.tool(
+        title="Set Pantry Item Image",
+        annotations=ToolAnnotations(idempotent_hint=False, open_world_hint=True),
+    )
+    @require_scopes("files.read", "pantry.write")
+    @require_capability("pantry", min_version="0.39.0")
+    @instrument_tool
+    async def nc_pantry_set_item_image(
+        pantry_list: str,
+        item_id: int,
+        image_path: str | None,
+        ctx: Context,
+        house: str | None = None,
+    ) -> PantryItemImageResponse:
+        """Set a checklist or inventory item's image from a Nextcloud file.
+
+        The image is copied into Pantry, so the whole house sees it and the
+        original can be moved or deleted.
+
+        Args:
+            pantry_list: Name or ID of the checklist or inventory it is on.
+            item_id: Item ID.
+            image_path: Path of the image in the user's files, e.g.
+                'Photos/milk.jpg'. Null removes the item's image.
+            house: House name or ID. Omit it when the user belongs to a single
+                house.
+        """
+        client = await get_client(ctx)
+        house_id = await _house_id(client, house)
+        list_id, kind = await _any_list(client, house_id, pantry_list)
+        file_id = None
+        if image_path is not None:
+            with _pantry_errors(f"looking up '{image_path}'"):
+                found = await client.webdav.get_fileid(image_path)
+            if found is None:
+                raise MCPError(code=-1, message=f"No file at '{image_path}'")
+            file_id = int(found)
+        with _pantry_errors(f"setting the image of item {item_id}"):
+            data = await client.pantry.set_item_image(
+                house_id, list_id, item_id, file_id, kind=kind
+            )
+        return PantryItemImageResponse(
+            item_id=item_id, image_file_id=data.get("imageFileId")
+        )
+
+    @mcp.tool(
+        title="Manage Pantry List",
+        annotations=ToolAnnotations(idempotent_hint=False, open_world_hint=True),
+    )
+    @require_scopes("pantry.write")
+    @require_capability("pantry", min_version="0.39.0")
+    @instrument_tool
+    async def nc_pantry_manage_list(
+        action: PantryListAction,
+        ctx: Context,
+        pantry_list: str | None = None,
+        house: str | None = None,
+        kind: PantryListKind = "checklist",
+        name: str | None = None,
+        description: str | None = None,
+        icon: str | None = None,
+        color: str | None = None,
+        sort_order: int | None = None,
+        restock_checklist: str | None = None,
+        expiry_warning_days: int | None = None,
+        stock_summary: bool | None = None,
+        item_defaults: PantryDefaultsInput | None = None,
+    ) -> PantryListResponse:
+        """Create, change, duplicate or archive a checklist or an inventory.
+
+        Actions:
+
+        - ``create``: a new list of ``kind`` called ``name``, with any of the
+          settings below.
+        - ``update``: change the settings given of ``pantry_list``.
+        - ``duplicate``: copy ``pantry_list`` and its items into a new list
+          called ``name``.
+        - ``archive`` / ``unarchive``: put it away, or bring it back.
+
+        Args:
+            action: What to do.
+            pantry_list: Name or ID of the checklist or inventory, for every
+                action but ``create``.
+            house: House name or ID. Omit it when the user belongs to a single
+                house.
+            kind: For ``create``: 'checklist' or 'inventory'.
+            name: The new list's name, or the new name on ``update``.
+            description: Description. An empty string clears it.
+            icon: Pantry icon key, e.g. 'cart', 'basket', 'home', 'silverware'.
+            color: Accent color as a hex string, e.g. '#4caf50'. An empty
+                string clears it.
+            sort_order: Position among the house's lists, lowest first.
+            restock_checklist: Inventory only: name or ID of the checklist that
+                items running low are added to, linking same-name items. An
+                empty string unsets it.
+            expiry_warning_days: Inventory only: days before its date that an
+                item counts as expiring.
+            stock_summary: Inventory only: send members a daily stock summary.
+            item_defaults: What new items on the list start with.
+        """
+        look = _given(name=name, description=description, icon=icon, color=color)
+        stock_settings = _given(
+            restock_checklist=restock_checklist,
+            expiryLeadDays=expiry_warning_days,
+            stockSummary=stock_summary,
+        )
+        if action in ("create", "duplicate") and not name:
+            raise MCPError(code=-1, message=f"Give the new list a name to {action}")
+        if action != "create" and not pantry_list:
+            raise MCPError(code=-1, message="Say which list")
+        given = {*look, *stock_settings, *_given(o=sort_order, d=item_defaults)}
+        if action not in ("create", "update") and given - {"name"}:
+            raise MCPError(
+                code=-1, message="Settings only go with actions 'create' and 'update'"
+            )
+
+        client = await get_client(ctx)
+        house_id = await _house_id(client, house)
+        list_id: int | None = None
+        list_kind: ListKind = kind
+        if action != "create" and pantry_list:
+            list_id, list_kind = await _any_list(
+                client, house_id, pantry_list, archived=action == "unarchive"
+            )
+        if stock_settings and list_kind != "inventory":
+            raise MCPError(
+                code=-1,
+                message="restock_checklist, expiry_warning_days and stock_summary "
+                "only go with an inventory",
+            )
+        # Resolved before anything is written, so a wrong name changes nothing.
+        settings = _given(sortOrder=sort_order, **stock_settings)
+        if (checklist := settings.pop("restock_checklist", None)) is not None:
+            settings["restockChecklistId"] = (
+                (await _house_and_list(client, str(house_id), checklist))[1]
+                if checklist
+                else 0
+            )
+        defaults: dict[str, dict[str, Any]] = {}
+        if item_defaults is not None:
+            # A new list has no categories or labels of its own yet: ID 0.
+            names = _Names(client, house_id, list_id or 0)
+            defaults = await _item_defaults(names, item_defaults, list_kind)
+
+        with _pantry_errors(f"trying to {action} the {list_kind}"):
+            if list_id is None:
+                data = await client.pantry.create_list(house_id, look, kind=list_kind)
+                list_id = data["id"]
+            elif action == "duplicate":
+                data = await client.pantry.duplicate_list(
+                    house_id, list_id, name or "", kind=list_kind
+                )
+            elif action == "update":
+                settings = {**look, **settings}
+                if not settings and not defaults:
+                    raise MCPError(code=-1, message="No settings given to update")
+                data = {}
+            else:
+                data = await client.pantry.archive_list(
+                    house_id, list_id, archived=action == "archive", kind=list_kind
+                )
+        with _pantry_errors(f"changing the settings of {list_kind} {list_id}"):
+            if settings:
+                data = await client.pantry.update_list(
+                    house_id, list_id, settings, kind=list_kind
+                )
+            if defaults:
+                data = await client.pantry.update_item_defaults(
+                    house_id, list_id, defaults, kind=list_kind
+                )
+        return PantryListResponse(
+            pantry_list=PantryListDetails.model_validate(
+                {
+                    **data,
+                    "kind": list_kind,
+                    "archived": data.get("archivedAt") is not None,
+                }
+            )
         )

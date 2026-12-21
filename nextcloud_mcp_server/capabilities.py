@@ -325,6 +325,8 @@ async def unmet_capability(
         return None
 
     advertised = block.get("version")
+    if isinstance(advertised, dict):  # Pantry: {"major": 0, ..., "string": "0.40.0"}
+        advertised = advertised.get("string")
     if not isinstance(advertised, str) or not advertised:
         return None  # app is there but says nothing about its version — fail open
     try:

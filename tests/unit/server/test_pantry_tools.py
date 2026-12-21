@@ -1,6 +1,7 @@
 """Unit tests for the Pantry tools: name resolution, de-duplication, toggling,
 prices and shopping mode."""
 
+from datetime import date
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -12,14 +13,21 @@ from mcp.server.mcpserver import MCPServer
 from mcp.shared.exceptions import MCPError
 
 from nextcloud_mcp_server.models.pantry import (
+    PantryChecklistItemInput,
+    PantryDefaultsInput,
     PantryItemInput,
+    PantryStockChange,
+    PantryStockInput,
+    PantryStockItem,
     ShoppingMarkInput,
     ShoppingPaidInput,
 )
 from nextcloud_mcp_server.server.pantry import (
+    change_amount,
     configure_pantry_tools,
     ingredient_to_item,
     pick,
+    stock_text,
     with_price,
 )
 
@@ -637,3 +645,412 @@ async def test_cancel_of_a_trip_that_already_ended_says_so(shop, tools):
 
     with pytest.raises(MCPError, match="had already ended"):
         await tools.nc_pantry_shopping_finish(action="cancel", ctx=CTX)
+
+
+# --- inventories (stock) ---
+
+FRIDGE = {"id": 7, "houseId": 1, "name": "Fridge"}
+CUPBOARD = {"id": 8, "houseId": 1, "name": "Cupboard"}
+
+
+def _stock_item(item_id: int, name: str, list_id: int = 7, **fields) -> dict:
+    return {
+        "id": item_id,
+        "listId": list_id,
+        "name": name,
+        "stockMode": "count",
+        "stockLevel": "full",
+        "stockStatus": "ok",
+        "expiryStatus": "none",
+        **fields,
+    }
+
+
+@pytest.fixture
+def stock(pantry):
+    """The ``pantry`` fake with two inventories next to its checklist."""
+
+    async def get_lists(house_id, kind="checklist", archived=False):
+        return [FRIDGE, CUPBOARD] if kind == "inventory" else [GROCERIES]
+
+    async def update_item(house_id, list_id, item_id, fields, kind="checklist"):
+        return _stock_item(item_id, "item", list_id, **fields)
+
+    pantry.get_lists.side_effect = get_lists
+    pantry.update_item.side_effect = update_item
+    return pantry
+
+
+@pytest.mark.parametrize(
+    ("on_hand", "target", "change", "expected"),
+    [
+        ("4 eggs", "12 eggs", -1, "3 eggs"),
+        ("1 L", None, -3, "0 L"),
+        ("1.2", None, -1.1, "0.1"),
+        ("1,5 L", None, -0.5, "1 L"),
+        ("eggs: 4", None, 6, "eggs: 10"),
+        ("10", None, 10, "20"),
+        (None, "12 eggs", 6, "6 eggs"),
+        ("", None, 2, "2"),
+        ("some", "12", 1, None),
+    ],
+)
+def test_change_amount_keeps_the_words_around_the_number(
+    on_hand, target, change, expected
+):
+    assert change_amount(on_hand, target, change) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [("1,5 L", "1.5 L"), ("2 x 1,5 L", "2 x 1,5 L"), ("4 eggs, big", "4 eggs, big")],
+)
+def test_stock_text_turns_only_the_counted_number_into_dots(text, expected):
+    assert stock_text(text) == expected
+
+
+@pytest.mark.parametrize("midnight", [1766275200, 1766271600, 1766293200])
+def test_expiry_is_the_same_day_from_any_timezones_midnight(midnight):
+    """2025-12-21 at midnight in UTC, Madrid and New York."""
+    item = PantryStockItem(**_stock_item(1, "milk", expiresAt=midnight))
+
+    assert item.expires_on == date(2025, 12, 21)
+    assert item.model_dump(mode="json")["expires_on"] == "2025-12-21"
+
+
+async def test_get_stock_covers_every_inventory_unless_one_is_named(stock, tools):
+    stock.get_all_stock.return_value = [
+        _stock_item(1, "milk", stockStatus="low"),
+        _stock_item(2, "ham", expiryStatus="expiring"),
+        _stock_item(3, "rice", 8),
+    ]
+    stock.get_items.return_value = [_stock_item(1, "milk")]
+
+    everything = await tools.nc_pantry_get_stock(ctx=CTX)
+    short = await tools.nc_pantry_get_stock(needs_restock=True, ctx=CTX)
+    fridge = await tools.nc_pantry_get_stock(inventory="fridge", ctx=CTX)
+
+    assert everything.total_count == 3
+    assert [i.name for i in short.items] == ["milk", "ham"]
+    assert fridge.total_count == 1
+    stock.get_items.assert_awaited_once_with(1, 7, kind="inventory")
+
+
+async def test_add_stock_items_skips_known_names_and_sends_stock_fields(stock, tools):
+    stock.get_items.return_value = [_stock_item(1, "Milk")]
+    stock.add_item.return_value = _stock_item(9, "yogurt")
+
+    result = await tools.nc_pantry_add_stock_items(
+        "Fridge",
+        [
+            PantryStockInput(name="milk"),
+            PantryStockInput(
+                name="yogurt",
+                quantity="1,5 kg",
+                target="3 kg",
+                expires_on=date(2025, 12, 21),
+            ),
+        ],
+        ctx=CTX,
+    )
+
+    assert ([i.id for i in result.skipped], [i.id for i in result.added]) == ([1], [9])
+    stock.add_item.assert_awaited_once_with(
+        1,
+        7,
+        name="yogurt",
+        fields={"quantity": "1.5 kg", "target": "3 kg", "expiresAt": 1766275200},
+        kind="inventory",
+    )
+
+
+async def test_adjust_stock_makes_the_changes_it_can_and_explains_the_rest(
+    stock, tools
+):
+    stock.get_all_stock.return_value = [
+        _stock_item(1, "eggs", quantity="4 eggs"),
+        _stock_item(2, "milk", quantity="1"),
+        _stock_item(3, "milk", 8, quantity="5"),
+        _stock_item(4, "flour", 8, stockMode="level"),
+    ]
+
+    result = await tools.nc_pantry_adjust_stock(
+        [
+            PantryStockChange(item="eggs", change=-1),
+            PantryStockChange(item="1", change=-1),
+            PantryStockChange(item="milk", change=-1),
+            PantryStockChange(item="milk", change=-1, inventory="cupboard"),
+            PantryStockChange(item="flour", change=-1),
+            PantryStockChange(item="ham", change=1),
+        ],
+        ctx=CTX,
+    )
+
+    assert [
+        (c.args[1], c.args[2], c.args[3]) for c in stock.update_item.await_args_list
+    ] == [
+        (7, 1, {"quantity": "3 eggs"}),
+        (7, 1, {"quantity": "2 eggs"}),
+        (8, 3, {"quantity": "4"}),
+    ]
+    assert [i.quantity for i in result.items] == ["2 eggs", "4"]
+    several, level, unknown = result.not_changed
+    assert "milk in Fridge" in several and "milk in Cupboard" in several
+    assert "tracked by level" in level
+    assert "No stock item matches 'ham'" in unknown
+
+
+async def test_adjust_stock_with_a_wrong_inventory_changes_nothing(stock, tools):
+    changes = [
+        PantryStockChange(item="eggs", change=-1),
+        PantryStockChange(item="milk", change=-1, inventory="attic"),
+    ]
+    with pytest.raises(MCPError, match="No inventory matches 'attic'"):
+        await tools.nc_pantry_adjust_stock(changes, ctx=CTX)
+
+    stock.update_item.assert_not_awaited()
+
+
+async def test_update_stock_item_clears_the_expiry_and_refs(stock, tools):
+    await tools.nc_pantry_update_stock_item(
+        "Fridge", 1, expires_on="", category="", stores=[], ctx=CTX
+    )
+
+    stock.update_item.assert_awaited_once_with(
+        1,
+        7,
+        1,
+        {"categoryId": 0, "storeIds": [], "expiresAt": 0},
+        kind="inventory",
+    )
+
+
+async def test_link_stock_item_by_name_ignores_accents(stock, tools):
+    rows = [{"itemId": 9, "name": "Plátano", "listName": "Groceries"}]
+    stock.get_link_targets.side_effect = [[], rows]
+    stock.link_stock_item.return_value = _stock_item(1, "Plátano")
+
+    await tools.nc_pantry_link_stock_item("Fridge", 1, "platano", ctx=CTX)
+
+    stock.link_stock_item.assert_awaited_once_with(1, 7, 1, 9)
+
+
+async def test_link_stock_item_says_which_list_each_candidate_is_on(stock, tools):
+    stock.get_link_targets.return_value = [
+        {"itemId": 9, "name": "Milk", "listName": "Groceries"},
+        {"itemId": 10, "name": "Milk", "listName": "Party"},
+    ]
+
+    with pytest.raises(MCPError, match="Milk in Groceries.*Milk in Party"):
+        await tools.nc_pantry_link_stock_item("Fridge", 1, "milk", ctx=CTX)
+
+
+async def test_link_stock_item_with_null_unlinks(stock, tools):
+    stock.link_stock_item.return_value = _stock_item(1, "milk", autoLink=False)
+
+    await tools.nc_pantry_link_stock_item("Fridge", 1, None, ctx=CTX)
+
+    stock.link_stock_item.assert_awaited_once_with(1, 7, 1, None)
+
+
+# --- item fields ---
+
+
+async def test_another_lists_category_is_not_offered(pantry, tools):
+    """Pantry accepts it, then never shows it on the item."""
+    pantry.get_categories.return_value = [
+        {"id": 5, "name": "Hygiene", "listId": 7},
+        {"id": 6, "name": "Dairy", "listId": None},
+    ]
+
+    with pytest.raises(MCPError, match="No category matches 'hygiene'.*'Dairy'"):
+        await tools.nc_pantry_update_item("Groceries", 2, category="hygiene", ctx=CTX)
+
+
+async def test_update_item_sends_every_editable_field(pantry, tools):
+    pantry.get_stores.return_value = [{"id": 4, "name": "Bonpreu"}]
+    pantry.get_labels.return_value = [{"id": 2, "name": "Offer", "listId": None}]
+    pantry.update_item.return_value = _item(2, "eggs")
+
+    await tools.nc_pantry_update_item(
+        "Groceries",
+        2,
+        stores=["bonpreu"],
+        labels=["offer"],
+        barcode="841",
+        rrule="FREQ=WEEKLY",
+        repeat_from_completion=True,
+        delete_on_done=False,
+        sort_order=3,
+        quantity_from_stock=True,
+        ctx=CTX,
+    )
+
+    pantry.update_item.assert_awaited_once_with(
+        1,
+        3,
+        2,
+        {
+            "barcode": "841",
+            "rrule": "FREQ=WEEKLY",
+            "repeatFromCompletion": True,
+            "deleteOnDone": False,
+            "sortOrder": 3,
+            "quantityPinned": False,
+            "storeIds": [4],
+            "labelIds": [2],
+        },
+    )
+
+
+async def test_add_items_sends_the_recurrence(pantry, tools):
+    pantry.add_item.return_value = _item(9, "milk")
+
+    await tools.nc_pantry_add_items(
+        "Groceries",
+        [PantryChecklistItemInput(name="milk", rrule="FREQ=WEEKLY")],
+        ctx=CTX,
+    )
+
+    assert pantry.add_item.await_args.kwargs["fields"] == {"rrule": "FREQ=WEEKLY"}
+
+
+async def test_items_leave_empty_details_out_of_the_output(pantry, tools):
+    pantry.get_items.return_value = [_item(1, "milk", barcode="841", labelIds=[])]
+
+    result = await tools.nc_pantry_get_items("Groceries", ctx=CTX)
+
+    dumped = result.model_dump()["items"][0]
+    assert dumped["barcode"] == "841"
+    assert "labelIds" not in dumped and "rrule" not in dumped
+
+
+async def test_a_refused_request_says_why_in_pantrys_words(pantry, tools):
+    request = httpx2.Request("PATCH", "http://nc.test")
+    response = httpx2.Response(
+        400,
+        json={"ocs": {"meta": {"message": "Item name cannot be empty"}, "data": []}},
+        request=request,
+    )
+    pantry.update_item.side_effect = httpx2.HTTPStatusError(
+        "400", request=request, response=response
+    )
+
+    with pytest.raises(MCPError, match="Item name cannot be empty"):
+        await tools.nc_pantry_update_item("Groceries", 2, name="", ctx=CTX)
+
+
+# --- lists ---
+
+
+async def test_move_items_finds_the_destination_among_both_kinds(stock, tools):
+    stock.move_items.return_value = {"success": True, "items": [], "skipped": [99]}
+
+    result = await tools.nc_pantry_move_items([1, 99], "fridge", ctx=CTX)
+
+    stock.move_items.assert_awaited_once_with(1, [1, 99], 7, copy=False)
+    assert (result.moved_ids, result.skipped_ids) == ([1], [99])
+
+
+async def test_set_item_image_refuses_a_missing_file(stock, tools, mocker):
+    client = SimpleNamespace(pantry=stock, webdav=AsyncMock())
+    client.webdav.get_fileid.return_value = None
+    mocker.patch(f"{MODULE}.get_client", AsyncMock(return_value=client))
+
+    with pytest.raises(MCPError, match="No file at 'x.jpg'"):
+        await tools.nc_pantry_set_item_image("Fridge", 1, "x.jpg", ctx=CTX)
+    stock.set_item_image.assert_not_awaited()
+
+
+async def test_set_item_image_sends_the_file_id_to_the_items_own_kind(
+    stock, tools, mocker
+):
+    client = SimpleNamespace(pantry=stock, webdav=AsyncMock())
+    client.webdav.get_fileid.return_value = "81"
+    mocker.patch(f"{MODULE}.get_client", AsyncMock(return_value=client))
+    stock.set_item_image.return_value = _stock_item(1, "milk", imageFileId=99)
+
+    result = await tools.nc_pantry_set_item_image("Fridge", 1, "x.jpg", ctx=CTX)
+
+    stock.set_item_image.assert_awaited_once_with(1, 7, 1, 81, kind="inventory")
+    assert result.image_file_id == 99
+
+
+async def test_create_inventory_applies_its_settings_after_creating_it(stock, tools):
+    stock.create_list.return_value = {**FRIDGE, "id": 9}
+    stock.update_list.return_value = {**FRIDGE, "id": 9, "restockChecklistId": 3}
+
+    result = await tools.nc_pantry_manage_list(
+        "create",
+        kind="inventory",
+        name="Freezer",
+        restock_checklist="groceries",
+        ctx=CTX,
+    )
+
+    stock.create_list.assert_awaited_once_with(1, {"name": "Freezer"}, kind="inventory")
+    stock.update_list.assert_awaited_once_with(
+        1, 9, {"restockChecklistId": 3}, kind="inventory"
+    )
+    assert (result.pantry_list.kind, result.pantry_list.restockChecklistId) == (
+        "inventory",
+        3,
+    )
+
+
+async def test_update_list_defaults_maps_each_mode(stock, tools):
+    stock.update_item_defaults.return_value = FRIDGE
+
+    await tools.nc_pantry_manage_list(
+        "update",
+        pantry_list="Fridge",
+        item_defaults=PantryDefaultsInput(
+            shelf_life_days=5, remember=["stores"], clear=["category"]
+        ),
+        ctx=CTX,
+    )
+
+    stock.update_list.assert_not_awaited()
+    stock.update_item_defaults.assert_awaited_once_with(
+        1,
+        7,
+        {
+            "shelfLifeDays": {"mode": "fixed", "value": 5},
+            "stores": {"mode": "remember"},
+            "category": {"mode": "none"},
+        },
+        kind="inventory",
+    )
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"action": "create"}, "Give the new list a name"),
+        ({"action": "archive"}, "Say which list"),
+        ({"action": "update", "pantry_list": "Fridge"}, "No settings given"),
+        (
+            {"action": "archive", "pantry_list": "Fridge", "color": "#fff"},
+            "Settings only go with",
+        ),
+        (
+            {"action": "update", "pantry_list": "Groceries", "stock_summary": True},
+            "only go with an inventory",
+        ),
+        (
+            {
+                "action": "update",
+                "pantry_list": "Groceries",
+                "item_defaults": PantryDefaultsInput(target="3"),
+            },
+            "not available on a checklist: target",
+        ),
+    ],
+)
+async def test_manage_list_refuses_what_does_not_apply(stock, tools, kwargs, message):
+    with pytest.raises(MCPError, match=message):
+        await tools.nc_pantry_manage_list(ctx=CTX, **kwargs)
+
+    stock.create_list.assert_not_awaited()
+    stock.update_list.assert_not_awaited()
+    stock.archive_list.assert_not_awaited()

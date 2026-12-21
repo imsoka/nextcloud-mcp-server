@@ -1,13 +1,22 @@
 """Pydantic models for Pantry app responses.
 
-Pantry's item payload carries much more than a shopping list needs (prices,
-restock links, custom fields, images). The models below declare the fields a
-caller acts on and drop the rest, so a 200-item list stays readable.
+Pantry's item payload carries much more than a shopping list needs. The models
+below declare the fields a caller acts on, leave the less common ones out of the
+output while they are empty (``_detail``), and drop the rest, so a 200-item list
+stays readable.
 """
 
-from typing import Literal
+from datetime import UTC, date, datetime
+from typing import Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    computed_field,
+    field_validator,
+    model_validator,
+)
 
 from .base import BaseResponse
 
@@ -16,6 +25,15 @@ from .base import BaseResponse
 ShoppingAction = Literal["view", "start", "switch_store"]
 ShoppingMarkAction = Literal["check", "uncheck", "skip", "restore"]
 ShoppingFinishAction = Literal["review", "close", "cancel"]
+PantryListKind = Literal["checklist", "inventory"]
+PantryListAction = Literal["create", "update", "duplicate", "archive", "unarchive"]
+StockMode = Literal["count", "level"]
+StockLevel = Literal["full", "low", "out"]
+
+
+def _detail(description: str, **kwargs: Any) -> Any:
+    """A field left out of the output while it is empty or false."""
+    return Field(description=description, exclude_if=lambda v: not v, **kwargs)
 
 
 class PantryHouse(BaseModel):
@@ -48,6 +66,28 @@ class PantryCategory(BaseModel):
     )
 
 
+class PantryPrice(BaseModel):
+    """A price of an item, at one store or (``storeId`` null) anywhere."""
+
+    storeId: int | None = Field(None, description="Store ID, or null for any store")
+    priceType: str | None = Field(None, description="'set' or 'range'")
+    priceMin: float | None = Field(None, description="Unit price (lower bound)")
+    priceMax: float | None = Field(None, description="Upper bound of a range")
+    priceCurrency: str | None = Field(None, description="Currency code, e.g. 'EUR'")
+
+
+class PantryStockLink(BaseModel):
+    """The other side of a link between a checklist item and a stock item."""
+
+    itemId: int = Field(description="Item ID")
+    name: str = Field(description="Item name")
+    listId: int = Field(description="ID of the list the item is on")
+    listName: str = Field(description="Name of that list")
+    state: str | None = _detail(
+        "For a checklist item: open, checked, archived or trashed", default=None
+    )
+
+
 class PantryItem(BaseModel):
     """An item on a Pantry checklist."""
 
@@ -60,6 +100,27 @@ class PantryItem(BaseModel):
     done: bool = Field(default=False, description="Whether the item is checked off")
     doneBy: str | None = Field(None, description="UID of who checked it off")
     addedBy: str | None = Field(None, description="UID of who added it")
+    storeIds: list[int] = _detail(
+        "Stores it is bought at; absent = any", default_factory=list
+    )
+    labelIds: list[int] = _detail("Its labels", default_factory=list)
+    prices: list[PantryPrice] = _detail("Its prices", default_factory=list)
+    barcode: str | None = _detail("Barcode (EAN/UPC)", default=None)
+    rrule: str | None = _detail("RRULE it reopens by", default=None)
+    repeatFromCompletion: bool = _detail(
+        "Whether rrule counts from when it was checked off", default=False
+    )
+    deleteOnDone: bool = _detail(
+        "Whether checking it off deletes it (Pantry's 'Once')", default=False
+    )
+    imageFileId: int | None = _detail("File ID of its image", default=None)
+    quantityPinned: bool = _detail(
+        "Whether the quantity was set by hand, so stock leaves it alone",
+        default=False,
+    )
+    restocks: list[PantryStockLink] = _detail(
+        "Inventory items that checking this off restocks", default_factory=list
+    )
 
 
 class PantryItemInput(BaseModel):
@@ -82,11 +143,24 @@ class PantryItemInput(BaseModel):
         ),
     )
     description: str | None = Field(None, description="Optional note on the item")
+    stores: list[str] | None = Field(
+        None, description="Names or IDs of the stores it is bought at"
+    )
+    labels: list[str] | None = Field(None, description="Label names or IDs")
+    barcode: str | None = Field(None, description="Barcode (EAN/UPC)")
 
     # A misspelled key fails validation instead of silently dropping a field.
     model_config = ConfigDict(extra="forbid")
 
-    @field_validator("quantity", "category", mode="before")
+    @field_validator(
+        "quantity",
+        "category",
+        "barcode",
+        "target",
+        "reorder_point",
+        mode="before",
+        check_fields=False,  # the last two are PantryStockInput's
+    )
     @classmethod
     def coerce_to_str(cls, v: object) -> object:
         """Accept ``3`` where Pantry stores the free-text string ``"3"``."""
@@ -98,14 +172,227 @@ class PantryItemInput(BaseModel):
         return v
 
 
-class PantryPrice(BaseModel):
-    """A price of an item, at one store or (``storeId`` null) anywhere."""
+class PantryChecklistItemInput(PantryItemInput):
+    """An item for a checklist: adds how it repeats."""
 
-    storeId: int | None = Field(None, description="Store ID, or null for any store")
-    priceType: str | None = Field(None, description="'set' or 'range'")
-    priceMin: float | None = Field(None, description="Unit price (lower bound)")
-    priceMax: float | None = Field(None, description="Upper bound of a range")
-    priceCurrency: str | None = Field(None, description="Currency code, e.g. 'EUR'")
+    rrule: str | None = Field(
+        None, description="RFC 5545 RRULE it reopens by, e.g. 'FREQ=WEEKLY'"
+    )
+    repeat_from_completion: bool | None = Field(
+        None, description="Count rrule from when it is checked off"
+    )
+    delete_on_done: bool | None = Field(
+        None, description="Delete it when it is checked off (a one-off)"
+    )
+
+
+class PantryStockInput(PantryItemInput):
+    """One item as an MCP caller supplies it to ``nc_pantry_add_stock_items``."""
+
+    quantity: str | None = Field(
+        None,
+        max_length=64,
+        description=(
+            "Counted item: how much is on hand, unit included, e.g. '4 eggs' "
+            "(starts at target when omitted). Level item: the amount to buy "
+            "when it runs low, e.g. '1 kg'"
+        ),
+    )
+    stock_mode: StockMode | None = Field(
+        None,
+        description=(
+            "'count' (default) for things you count; 'level' for full/low/out, "
+            "e.g. flour or spices"
+        ),
+    )
+    stock_level: StockLevel | None = Field(None, description="For a level item")
+    target: str | None = Field(
+        None, max_length=64, description="Counted item: how much to have when full"
+    )
+    reorder_point: str | None = Field(
+        None,
+        max_length=64,
+        description="Counted item: low at or below this (default: below target)",
+    )
+    expires_on: date | None = Field(None, description="Last day it is good")
+    shelf_life_days: int | None = Field(
+        None,
+        ge=1,
+        le=36500,
+        description="Days it keeps. Every restock renews the expiry date by it",
+    )
+
+
+class PantryStockItem(BaseModel):
+    """An item of an inventory: how much there is at home."""
+
+    id: int = Field(description="Item ID")
+    listId: int = Field(description="ID of the inventory the item is in")
+    name: str = Field(description="Item name")
+    stockMode: StockMode = Field(description="'count', or 'level' (full/low/out)")
+    quantity: str | None = Field(
+        None,
+        description="On hand for a counted item, amount to buy for a level item",
+    )
+    stockLevel: StockLevel | None = Field(None, description="For a level item only")
+    target: str | None = Field(None, description="How much to have when full")
+    stockStatus: str = Field(
+        description=(
+            "ok, low, out, or uncounted (no number in the quantity or the target)"
+        )
+    )
+    shortfall: str | None = _detail("What to buy to restock it", default=None)
+    reorderPoint: str | None = _detail("Low at or below this", default=None)
+    expiryStatus: str = Field("none", description="none, ok, expiring or expired")
+    expiresAt: int | None = Field(None, exclude=True)
+    shelfLifeDays: int | None = _detail("Days it keeps", default=None)
+    description: str | None = _detail("Free-text description", default=None)
+    categoryId: int | None = Field(None, description="Category ID, if any")
+    storeIds: list[int] = _detail("Stores it is bought at", default_factory=list)
+    labelIds: list[int] = _detail("Its labels", default_factory=list)
+    prices: list[PantryPrice] = _detail("Its prices", default_factory=list)
+    barcode: str | None = _detail("Barcode (EAN/UPC)", default=None)
+    imageFileId: int | None = _detail("File ID of its image", default=None)
+    autoLink: bool = Field(
+        default=True,
+        description="Whether it is linked by name to its restock checklist",
+    )
+    stockLink: PantryStockLink | None = Field(
+        None, description="The checklist item that restocks it, if linked"
+    )
+    linkCandidates: list[PantryStockLink] = _detail(
+        "Same-name checklist items, when several match and none is linked",
+        default_factory=list,
+    )
+
+    @model_validator(mode="after")
+    def level_only_when_tracked_by_level(self) -> Self:
+        """Pantry reports 'full' for counted items too, which would mislead."""
+        if self.stockMode != "level":
+            self.stockLevel = None
+        return self
+
+    @computed_field(description="Last day it is good, if it expires")
+    @property
+    def expires_on(self) -> date | None:
+        if self.expiresAt is None:
+            return None
+        # A midnight in whatever timezone set it: rounding finds its day, as
+        # Pantry does.
+        return datetime.fromtimestamp(self.expiresAt + 43200, UTC).date()
+
+
+class PantryStockChange(BaseModel):
+    """One amount used up or added, for ``nc_pantry_adjust_stock``."""
+
+    item: str = Field(min_length=1, description="Item name or ID")
+    change: float = Field(
+        description="Amount to add; negative when used up, e.g. -2",
+        allow_inf_nan=False,
+    )
+    inventory: str | None = Field(
+        None, description="Inventory name or ID, when several have the item"
+    )
+
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("item", "inventory", mode="before")
+    @classmethod
+    def coerce_id(cls, v: object) -> object:
+        """Accept an ID given as a number."""
+        if isinstance(v, int) and not isinstance(v, bool):
+            return str(v)
+        return v
+
+
+class PantryLabel(BaseModel):
+    """An item label of a house."""
+
+    id: int = Field(description="Label ID")
+    name: str = Field(description="Label name")
+    listId: int | None = Field(
+        None, description="List the label is limited to, or null for the whole house"
+    )
+
+
+class PantryInventory(PantryList):
+    """A Pantry inventory: a place at home whose stock is tracked."""
+
+    needsRestock: int = Field(0, description="Items low, out, expiring or expired")
+    restockChecklistId: int | None = Field(
+        None, description="Checklist that low items are added to, if set"
+    )
+    expiryLeadDays: int | None = Field(
+        None, description="Days before its date an item counts as expiring"
+    )
+
+
+class PantryListDetails(PantryList):
+    """A checklist or inventory with its settings."""
+
+    kind: PantryListKind = Field(description="'checklist' or 'inventory'")
+    icon: str | None = Field(None, description="Icon key")
+    color: str | None = Field(None, description="Accent color")
+    archived: bool = Field(default=False, description="Whether it is archived")
+    itemDefaults: dict[str, Any] | None = Field(
+        None, description="What new items start with, by field"
+    )
+    restockChecklistId: int | None = _detail(
+        "Inventory: checklist that low items are added to", default=None
+    )
+    expiryLeadDays: int | None = _detail(
+        "Inventory: days before its date an item counts as expiring", default=None
+    )
+    stockSummary: bool = _detail(
+        "Inventory: whether members get a daily stock summary", default=False
+    )
+
+
+ItemDefaultKey = Literal[
+    "category",
+    "stores",
+    "labels",
+    "quantity",
+    "recurrence",
+    "stock_mode",
+    "target",
+    "reorder_point",
+    "shelf_life_days",
+]
+
+
+class PantryDefaultsInput(BaseModel):
+    """What new items on a list start with. Fields left out are not changed."""
+
+    category: str | None = Field(None, description="Category name or ID")
+    stores: list[str] | None = Field(None, description="Store names or IDs")
+    labels: list[str] | None = Field(None, description="Label names or IDs")
+    quantity: str | None = Field(None, max_length=64, description="Quantity")
+    rrule: str | None = Field(
+        None, description="Checklist: RRULE new items repeat by, e.g. 'FREQ=WEEKLY'"
+    )
+    delete_on_done: bool | None = Field(
+        None, description="Checklist: new items are one-offs, deleted when checked"
+    )
+    stock_mode: StockMode | None = Field(None, description="Inventory: stock mode")
+    target: str | None = Field(None, max_length=64, description="Inventory: target")
+    reorder_point: str | None = Field(
+        None, max_length=64, description="Inventory: reorder point"
+    )
+    shelf_life_days: int | None = Field(
+        None, ge=1, le=36500, description="Inventory: days new items keep"
+    )
+    remember: list[
+        Literal["category", "stores", "labels", "recurrence", "stock_mode"]
+    ] = Field(
+        default_factory=list,
+        description="Fields that start as they were on the last item added",
+    )
+    clear: list[ItemDefaultKey] = Field(
+        default_factory=list, description="Fields to leave without a default"
+    )
+
+    model_config = ConfigDict(extra="forbid")
 
 
 class PantryStore(BaseModel):
@@ -242,6 +529,79 @@ class ListPantryCategoriesResponse(BaseResponse):
     house_id: int = Field(description="ID of the house")
     categories: list[PantryCategory] = Field(description="Categories of the house")
     total_count: int = Field(description="Number of categories returned")
+
+
+class ListPantryStoresAndLabelsResponse(BaseResponse):
+    """Response model for listing the stores and labels of a house."""
+
+    house_id: int = Field(description="ID of the house")
+    stores: list[PantryStore] = Field(description="Stores of the house")
+    labels: list[PantryLabel] = Field(description="Item labels of the house")
+
+
+class ListPantryInventoriesResponse(BaseResponse):
+    """Response model for listing the inventories of a house."""
+
+    house_id: int = Field(description="ID of the house")
+    inventories: list[PantryInventory] = Field(description="Active inventories")
+    total_count: int = Field(description="Number of inventories returned")
+
+
+class PantryListResponse(BaseResponse):
+    """Response model for an action on a checklist or inventory."""
+
+    pantry_list: PantryListDetails = Field(description="The list after the action")
+
+
+class PantryStockResponse(BaseResponse):
+    """Response model for listing stock."""
+
+    house_id: int = Field(description="ID of the house")
+    items: list[PantryStockItem] = Field(description="Stock items")
+    total_count: int = Field(description="Number of items returned")
+
+
+class AddPantryStockResponse(BaseResponse):
+    """Response model for adding items to an inventory."""
+
+    house_id: int = Field(description="ID of the house")
+    list_id: int = Field(description="ID of the inventory")
+    added: list[PantryStockItem] = Field(description="Items created")
+    skipped: list[PantryStockItem] = Field(
+        description="Items already in the inventory, left untouched"
+    )
+
+
+class PantryStockItemResponse(BaseResponse):
+    """Response model for a single stock item."""
+
+    item: PantryStockItem = Field(description="The item")
+
+
+class AdjustPantryStockResponse(BaseResponse):
+    """Response model for using up or adding stock."""
+
+    house_id: int = Field(description="ID of the house")
+    items: list[PantryStockItem] = Field(description="The items after the change")
+    not_changed: list[str] = Field(
+        default_factory=list, description="Changes not made, each with the reason"
+    )
+
+
+class MovePantryItemsResponse(BaseResponse):
+    """Response model for moving or copying items to another list."""
+
+    house_id: int = Field(description="ID of the house")
+    list_id: int = Field(description="ID of the destination list")
+    moved_ids: list[int] = Field(description="IDs given that were moved or copied")
+    skipped_ids: list[int] = Field(description="IDs Pantry did not act on")
+
+
+class PantryItemImageResponse(BaseResponse):
+    """Response model for setting or clearing an item's image."""
+
+    item_id: int = Field(description="Item ID")
+    image_file_id: int | None = Field(None, description="File ID of the image, if any")
 
 
 class ListPantryItemsResponse(BaseResponse):

@@ -61,8 +61,9 @@ AVAILABLE_APPS: dict[str, Callable[[MCPServer], None]] = {
 # absence of a key is what closes the gate and most apps publish nothing:
 #
 #   notes / tables / deck / cookbook → own key, carries `version`
-#   pantry                           → own key; `version` is an object, so
-#                                      tools gate on `features`, not versions
+#   pantry                           → own key; `version` is an object whose
+#                                      `string` min_version compares. Prefer
+#                                      `features`, but it lists no inventories
 #   activity                         → own key (`apiv2` features), no version
 #   talk                             → `spreed`; the whole block is omitted for
 #                                      a user Talk is disabled for, which is
