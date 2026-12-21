@@ -170,6 +170,7 @@ async def test_update_operations_not_idempotent(nc_mcp_client: ClientSession):
     # and playlists, or Pantry on a checklist item.
     idempotent_exceptions = {
         "nc_pantry_update_item",
+        "nc_pantry_update_stock_item",
         "nc_shopping_list_update_list",
         "nc_shopping_list_update_item",
         "nc_lucarne_update_catalog",

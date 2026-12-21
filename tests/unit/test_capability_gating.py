@@ -183,6 +183,17 @@ async def test_missing_version_field_fails_open():
     assert await unmet_capability(client, "alice", "deck", "1.18.0") is None
 
 
+async def test_version_given_as_an_object_is_compared_by_its_string():
+    """Pantry advertises ``{"major": 0, "minor": 38, ..., "string": "0.38.0"}``."""
+    version = {"major": 0, "minor": 38, "micro": 0, "string": "0.38.0"}
+    client = _client(_payload(pantry={"version": version}))
+
+    assert await unmet_capability(client, "alice", "pantry", "0.38.0") is None
+    assert "0.38.0" in (
+        await unmet_capability(client, "alice", "pantry", "0.39.0") or ""
+    )
+
+
 async def test_unparseable_advertised_version_fails_open():
     client = _client(_payload(deck={"version": "nightly"}))
     assert await unmet_capability(client, "alice", "deck", "1.18.0") is None
